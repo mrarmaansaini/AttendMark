@@ -1,6 +1,8 @@
-// AttendMark Web App Core Script
+// AttendMark Web App Core Script (v2.0 - Teacher & Student Modes)
 
 const STORAGE_KEY = 'attendmark_web_db_v1';
+const STUDENT_PASS_KEY = 'attendmark_student_pass_v2';
+const SESSION_KEY = 'attendmark_session_v2';
 
 function safeCreateIcons() {
   if (typeof lucide !== 'undefined' && lucide.createIcons) {
@@ -12,6 +14,15 @@ function safeCreateIcons() {
   }
 }
 
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 // Initial state schema & seed
 const defaultDb = {
   profile: {
@@ -19,26 +30,81 @@ const defaultDb = {
     phoneE164: "",
     schoolName: "",
     designation: "",
-    preferredWhatsAppApp: "com.whatsapp"
+    preferredWhatsAppApp: "com.whatsapp",
+    teacherPin: ""
   },
   activeClassId: "",
   classes: [],
   students: [],
   exams: [],
   marks: [],
-  attendance: {}
+  attendance: {},
+  notices: []
 };
+
+function generateUniqueStudentCode(existingSet) {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  let attempts = 0;
+  do {
+    let suffix = "";
+    for (let i = 0; i < 6; i++) {
+      suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    code = `AM-${suffix}`;
+    attempts++;
+  } while (existingSet && existingSet.has(code) && attempts < 50);
+  if (existingSet) existingSet.add(code);
+  return code;
+}
+
+function ensureDbIntegrity(targetDb) {
+  if (!targetDb || typeof targetDb !== 'object') {
+    return JSON.parse(JSON.stringify(defaultDb));
+  }
+  targetDb.profile = Object.assign({}, defaultDb.profile, targetDb.profile || {});
+  if (!Array.isArray(targetDb.classes)) targetDb.classes = [];
+  if (!Array.isArray(targetDb.students)) targetDb.students = [];
+  if (!Array.isArray(targetDb.exams)) targetDb.exams = [];
+  if (!Array.isArray(targetDb.marks)) targetDb.marks = [];
+  if (!targetDb.attendance || typeof targetDb.attendance !== 'object') targetDb.attendance = {};
+  if (!Array.isArray(targetDb.notices)) targetDb.notices = [];
+
+  const usedCodes = new Set();
+  let mutated = false;
+  targetDb.students.forEach(s => {
+    if (s.uniqueCode && typeof s.uniqueCode === 'string' && s.uniqueCode.trim()) {
+      s.uniqueCode = s.uniqueCode.trim().toUpperCase();
+      if (usedCodes.has(s.uniqueCode)) {
+        s.uniqueCode = generateUniqueStudentCode(usedCodes);
+        mutated = true;
+      } else {
+        usedCodes.add(s.uniqueCode);
+      }
+    } else {
+      s.uniqueCode = generateUniqueStudentCode(usedCodes);
+      mutated = true;
+    }
+  });
+  return { db: targetDb, mutated };
+}
 
 let db = loadDatabase();
 
 function loadDatabase() {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (!raw) {
-    saveDatabase(defaultDb);
-    return JSON.parse(JSON.stringify(defaultDb));
+    const fresh = JSON.parse(JSON.stringify(defaultDb));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
+    return fresh;
   }
   try {
-    return JSON.parse(raw);
+    const parsed = JSON.parse(raw);
+    const { db: normalized, mutated } = ensureDbIntegrity(parsed);
+    if (mutated) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+    }
+    return normalized;
   } catch (e) {
     console.error("Failed to parse local storage, resetting to defaults", e);
     return JSON.parse(JSON.stringify(defaultDb));
@@ -140,7 +206,7 @@ let currentTab = 'dashboard';
 
 function switchTab(tabId) {
   currentTab = tabId;
-  const tabs = ['dashboard', 'attendance', 'marks', 'students', 'profile'];
+  const tabs = ['dashboard', 'attendance', 'marks', 'students', 'notices', 'profile'];
   tabs.forEach(t => {
     const el = document.getElementById(`tab-${t}`);
     const navDesktop = document.getElementById(`nav-${t}`);
@@ -152,7 +218,7 @@ function switchTab(tabId) {
         navDesktop.className = "nav-btn w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl font-bold text-sm bg-indigo-50 text-indigo-700 shadow-sm";
       }
       if (navMob) {
-        navMob.className = "flex flex-col items-center py-1 px-2.5 text-indigo-600 font-bold";
+        navMob.className = "flex flex-col items-center py-1 px-2 text-indigo-600 font-bold";
       }
     } else {
       el?.classList.add('hidden');
@@ -160,7 +226,7 @@ function switchTab(tabId) {
         navDesktop.className = "nav-btn w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl font-medium text-sm text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition";
       }
       if (navMob) {
-        navMob.className = "flex flex-col items-center py-1 px-2.5 text-slate-400 hover:text-slate-700 transition";
+        navMob.className = "flex flex-col items-center py-1 px-2 text-slate-400 hover:text-slate-700 transition";
       }
     }
   });
@@ -170,6 +236,7 @@ function switchTab(tabId) {
   if (tabId === 'attendance') renderAttendance();
   if (tabId === 'marks') renderMarks();
   if (tabId === 'students') renderStudents();
+  if (tabId === 'notices') renderNotices();
   if (tabId === 'profile') renderProfile();
 
   safeCreateIcons();
@@ -237,8 +304,8 @@ function renderDashboard() {
   document.getElementById("dash-stat-exams").textContent = exams.length;
 
   // Attendance metrics for today
-  const attKey = `${today}_${activeClass.id}`;
-  const dayLog = db.attendance[attKey] || {};
+  const attKey = activeClass ? `${today}_${activeClass.id}` : '';
+  const dayLog = attKey ? (db.attendance[attKey] || {}) : {};
   let presentCount = 0;
   let absentCount = 0;
 
@@ -311,8 +378,8 @@ function renderAttendance() {
     dateInput.value = getTodayIsoDate();
   }
   const dateStr = dateInput.value;
-  const attKey = `${dateStr}_${activeClass.id}`;
-  const dayLog = db.attendance[attKey] || {};
+  const attKey = activeClass ? `${dateStr}_${activeClass.id}` : '';
+  const dayLog = attKey ? (db.attendance[attKey] || {}) : {};
 
   let present = 0, absent = 0, late = 0, excused = 0;
   students.forEach(s => {
@@ -745,25 +812,39 @@ function renderStudents() {
   const search = (document.getElementById("student-search-input")?.value || "").toLowerCase().trim();
 
   const filtered = students.filter(s => {
-    return s.name.toLowerCase().includes(search) || s.rollNo.toLowerCase().includes(search);
+    return s.name.toLowerCase().includes(search) ||
+      s.rollNo.toLowerCase().includes(search) ||
+      (s.uniqueCode || "").toLowerCase().includes(search);
   });
 
   const tbody = document.getElementById("students-list-tbody");
   if (filtered.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">No students match your query.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-xs text-slate-400">No students match your query.</td></tr>`;
     return;
   }
 
   tbody.innerHTML = filtered.map(s => {
+    const code = escapeHtml(s.uniqueCode || "-");
     return `
       <tr class="hover:bg-slate-50/60 transition">
-        <td class="py-3 px-4 font-mono font-bold text-xs text-slate-500">${s.rollNo}</td>
+        <td class="py-3 px-4 font-mono font-bold text-xs text-slate-500">${escapeHtml(s.rollNo)}</td>
         <td class="py-3 px-4">
-          <p class="font-bold text-slate-800">${s.name}</p>
+          <p class="font-bold text-slate-800">${escapeHtml(s.name)}</p>
+        </td>
+        <td class="py-3 px-4">
+          <div class="flex items-center space-x-1.5">
+            <span class="px-2 py-0.5 rounded-lg bg-sky-50 border border-sky-200 font-mono font-extrabold text-xs text-sky-800">${code}</span>
+            <button onclick="copyStudentCode('${code}')" class="p-1 text-slate-400 hover:text-indigo-600 rounded transition" title="Copy Unique No.">
+              <i data-lucide="copy" class="w-3.5 h-3.5"></i>
+            </button>
+            <button onclick="regenerateStudentCode('${s.id}')" class="p-1 text-slate-400 hover:text-amber-600 rounded transition" title="Regenerate Unique No.">
+              <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            </button>
+          </div>
         </td>
         <td class="py-3 px-4 text-xs">
-          <p class="font-medium text-slate-700">${s.guardianName || 'Guardian'}</p>
-          <p class="font-mono text-slate-400">${s.guardianPhoneE164 || '-'}</p>
+          <p class="font-medium text-slate-700">${escapeHtml(s.guardianName || 'Guardian')}</p>
+          <p class="font-mono text-slate-400">${escapeHtml(s.guardianPhoneE164 || '-')}</p>
         </td>
         <td class="py-3 px-4">
           <span class="inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-xs font-bold ${s.whatsappConsent ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'}">
@@ -771,11 +852,19 @@ function renderStudents() {
             <span>${s.whatsappConsent ? 'Consented' : 'Opt-Out'}</span>
           </span>
         </td>
-        <td class="py-3 px-4 text-xs text-slate-500">${s.notes || '-'}</td>
+        <td class="py-3 px-4 text-xs text-slate-500">${escapeHtml(s.notes || '-')}</td>
         <td class="py-3 px-4 text-right">
-          <button onclick="deleteStudent('${s.id}')" class="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition" title="Delete Student">
-            <i data-lucide="trash-2" class="w-4 h-4"></i>
-          </button>
+          <div class="inline-flex items-center space-x-1">
+            <button onclick="exportStudentPass('${s.id}')" class="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg transition" title="Download Student Pass (.json)">
+              <i data-lucide="id-card" class="w-4 h-4"></i>
+            </button>
+            <button onclick="shareStudentCodeWhatsApp('${s.id}')" class="p-1.5 text-whatsapp hover:bg-emerald-50 rounded-lg transition" title="Send Unique No. via WhatsApp">
+              <i data-lucide="send" class="w-4 h-4"></i>
+            </button>
+            <button onclick="deleteStudent('${s.id}')" class="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition" title="Delete Student">
+              <i data-lucide="trash-2" class="w-4 h-4"></i>
+            </button>
+          </div>
         </td>
       </tr>
     `;
@@ -784,23 +873,167 @@ function renderStudents() {
   safeCreateIcons();
 }
 
+function fillGeneratedStudentCode() {
+  const used = new Set(db.students.map(s => (s.uniqueCode || "").toUpperCase()));
+  const input = document.getElementById("new-stu-unique-code");
+  if (input) input.value = generateUniqueStudentCode(used);
+}
+
+function copyStudentCode(code) {
+  if (!code || code === '-') return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(code).then(() => {
+      showToast(`Copied Unique No: ${code}`, "success");
+    }).catch(() => {
+      showToast(`Unique No: ${code}`, "info");
+    });
+  } else {
+    showToast(`Unique No: ${code}`, "info");
+  }
+}
+
+function regenerateStudentCode(studentId) {
+  const stu = db.students.find(s => s.id === studentId);
+  if (!stu) return;
+  if (!confirm(`Regenerate Unique Access No. for ${stu.name}? Their previous number (${stu.uniqueCode}) will stop working.`)) return;
+  const used = new Set(db.students.map(s => (s.uniqueCode || "").toUpperCase()));
+  stu.uniqueCode = generateUniqueStudentCode(used);
+  saveDatabase();
+  renderStudents();
+  showToast(`New Unique No. for ${stu.name}: ${stu.uniqueCode}`, "success");
+}
+
+function shareStudentCodeWhatsApp(studentId) {
+  const stu = db.students.find(s => s.id === studentId);
+  if (!stu || !stu.guardianPhoneE164) {
+    showToast("Guardian phone number is missing for this student", "error");
+    return;
+  }
+  const cls = db.classes.find(c => c.id === stu.classId) || getActiveClass();
+  const msg = `Hello ${stu.guardianName || 'Guardian'},\n\nHere is the AttendMark v2.0 Student Portal access for *${stu.name}* (Roll: ${stu.rollNo}, ${cls ? cls.name : 'Class'}):\n\nUnique Student No: *${stu.uniqueCode}*\n\nOpen AttendMark, choose *Student Mode*, and enter this Unique No. to view attendance, exam marks, report cards, and class notices.\n\nRegards,\n${db.profile.fullName || 'Teacher'}\n${db.profile.schoolName || 'AttendMark Academy'}`;
+  const cleanPhone = stu.guardianPhoneE164.replace(/[^\d+]/g, '');
+  const url = `https://api.whatsapp.com/send?phone=${encodeURIComponent(cleanPhone)}&text=${encodeURIComponent(msg)}`;
+  window.open(url, '_blank');
+}
+
+function exportStudentPass(studentId) {
+  const stu = db.students.find(s => s.id === studentId);
+  if (!stu) return;
+  const cls = db.classes.find(c => c.id === stu.classId) || getActiveClass();
+  const classId = cls ? cls.id : stu.classId;
+  const classStudents = db.students.filter(s => s.classId === classId);
+  const classExams = db.exams.filter(e => e.classId === classId);
+
+  // Compute exam marks and rank for this student without exposing classmates' private info
+  const studentExamRecords = classExams.map(ex => {
+    const marksMap = getMarksMapForExam(ex.id);
+    const ranked = classStudents.map(cs => ({
+      id: cs.id,
+      score: marksMap[cs.id] !== undefined ? marksMap[cs.id] : 0
+    })).sort((a, b) => b.score - a.score);
+    const rankIdx = ranked.findIndex(r => r.id === stu.id);
+    const myScore = marksMap[stu.id] !== undefined ? marksMap[stu.id] : 0;
+    return {
+      examId: ex.id,
+      marksObtained: myScore,
+      rank: rankIdx >= 0 ? rankIdx + 1 : 1,
+      totalStudents: classStudents.length
+    };
+  });
+
+  // Compute overall rank across all class exams
+  const overallTotals = classStudents.map(cs => {
+    let sum = 0;
+    classExams.forEach(ex => {
+      const m = db.marks.find(mk => mk.examId === ex.id && mk.studentId === cs.id);
+      sum += m ? Number(m.marksObtained) || 0 : 0;
+    });
+    return { id: cs.id, sum };
+  }).sort((a, b) => b.sum - a.sum);
+  const overallRank = Math.max(1, overallTotals.findIndex(o => o.id === stu.id) + 1);
+
+  // Scoped attendance for this student only
+  const studentAttendance = {};
+  Object.keys(db.attendance || {}).forEach(key => {
+    if (key.endsWith(`_${classId}`) && db.attendance[key][stu.id]) {
+      const dateIso = key.split("_")[0];
+      studentAttendance[dateIso] = db.attendance[key][stu.id];
+    }
+  });
+
+  const classNotices = (db.notices || []).filter(n => !n.classId || n.classId === classId);
+
+  const passPayload = {
+    type: "attendmark_student_pass_v2",
+    exportedAt: Date.now(),
+    teacher: {
+      fullName: db.profile.fullName || "Class Teacher",
+      schoolName: db.profile.schoolName || "AttendMark Academy",
+      designation: db.profile.designation || "",
+      phoneE164: db.profile.phoneE164 || ""
+    },
+    classInfo: cls || { id: classId, name: "Class", section: "A", academicYear: "2024-2025" },
+    student: {
+      id: stu.id,
+      classId: stu.classId,
+      name: stu.name,
+      rollNo: stu.rollNo,
+      uniqueCode: stu.uniqueCode,
+      guardianName: stu.guardianName || "",
+      guardianPhoneE164: stu.guardianPhoneE164 || "",
+      notes: stu.notes || ""
+    },
+    exams: classExams,
+    studentMarks: studentExamRecords,
+    overallRank: overallRank,
+    totalStudents: classStudents.length,
+    studentAttendance: studentAttendance,
+    notices: classNotices
+  };
+
+  const blob = new Blob([JSON.stringify(passPayload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `student_pass_${stu.name.replace(/\s+/g, '_')}_${stu.uniqueCode}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast(`Student Pass downloaded for ${stu.name} (${stu.uniqueCode})`, "success");
+}
+
 function handleCreateStudent(e) {
   e.preventDefault();
   const activeClass = getActiveClass();
+  if (!activeClass) {
+    showToast("Please create a class first before adding students", "error");
+    return;
+  }
   const name = document.getElementById("new-stu-name").value.trim();
   const roll = document.getElementById("new-stu-roll").value.trim();
   const guardian = document.getElementById("new-stu-guardian").value.trim();
   const phone = document.getElementById("new-stu-phone").value.trim();
   const consent = document.getElementById("new-stu-consent").checked;
   const notes = document.getElementById("new-stu-notes").value.trim();
+  let customCode = (document.getElementById("new-stu-unique-code")?.value || "").trim().toUpperCase();
 
   if (!name || !roll || !phone) return;
+
+  const used = new Set(db.students.map(s => (s.uniqueCode || "").toUpperCase()));
+  if (customCode) {
+    if (used.has(customCode)) {
+      showToast(`Unique No. "${customCode}" is already assigned to another student`, "error");
+      return;
+    }
+  } else {
+    customCode = generateUniqueStudentCode(used);
+  }
 
   const newStu = {
     id: "stu_" + Date.now(),
     classId: activeClass.id,
     name,
     rollNo: roll,
+    uniqueCode: customCode,
     guardianName: guardian,
     guardianPhoneE164: phone,
     whatsappConsent: consent,
@@ -812,7 +1045,7 @@ function handleCreateStudent(e) {
   closeModal('add-student-modal');
   e.target.reset();
   renderStudents();
-  showToast(`Student "${name}" added to roster!`, "success");
+  showToast(`Student "${name}" added! Unique No: ${customCode}`, "success");
 }
 
 function deleteStudent(studentId) {
@@ -825,7 +1058,7 @@ function deleteStudent(studentId) {
 }
 
 function downloadStudentTemplateCsv() {
-  const sample = "name,roll_no,guardian_name,guardian_phone,notes\nJohn Doe,101,Jane Doe,+14155552671,Bus route 4\nAlice Smith,102,Bob Smith,+14155552672,Prefers evening calls";
+  const sample = "name,roll_no,guardian_name,guardian_phone,notes,unique_code\nJohn Doe,101,Jane Doe,+14155552671,Bus route 4,AM-101A\nAlice Smith,102,Bob Smith,+14155552672,Prefers evening calls,";
   downloadCsv(sample, "student_import_template.csv");
   showToast("Sample CSV template downloaded", "success");
 }
@@ -833,11 +1066,11 @@ function downloadStudentTemplateCsv() {
 function exportStudentsRosterCsv() {
   const activeClass = getActiveClass();
   const students = getStudentsForActiveClass();
-  let csv = "Roll No,Student Name,Guardian Name,Guardian Phone,WhatsApp Consent,Notes,Class\n";
+  let csv = "Roll No,Student Name,Unique Access No,Guardian Name,Guardian Phone,WhatsApp Consent,Notes,Class\n";
   students.forEach(s => {
-    csv += `"${s.rollNo}","${s.name}","${s.guardianName}","${s.guardianPhoneE164}",${s.whatsappConsent ? 'YES' : 'NO'},"${s.notes}","${activeClass.name}"\n`;
+    csv += `"${s.rollNo}","${s.name}","${s.uniqueCode || ''}","${s.guardianName}","${s.guardianPhoneE164}",${s.whatsappConsent ? 'YES' : 'NO'},"${s.notes}","${activeClass ? activeClass.name : ''}"\n`;
   });
-  downloadCsv(csv, `students_roster_${activeClass.name.replace(/\s+/g, '_')}.csv`);
+  downloadCsv(csv, `students_roster_${(activeClass ? activeClass.name : 'class').replace(/\s+/g, '_')}.csv`);
   showToast("Student Roster CSV downloaded", "success");
 }
 
@@ -863,25 +1096,30 @@ function processCsvImport() {
       const activeClass = getActiveClass();
       let importedCount = 0;
 
+      const used = new Set(db.students.map(s => (s.uniqueCode || "").toUpperCase()));
       for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
         if (cols.length < 2) continue;
 
-        let name = "", roll = "", guardian = "", phone = "", notes = "";
+        let name = "", roll = "", guardian = "", phone = "", notes = "", uniqueCode = "";
         headers.forEach((h, idx) => {
           if (h.includes("name") && !h.includes("guardian")) name = cols[idx] || "";
           else if (h.includes("roll") || h.includes("seat")) roll = cols[idx] || "";
+          else if (h.includes("unique") || h.includes("code") || h.includes("access")) uniqueCode = (cols[idx] || "").trim().toUpperCase();
           else if (h.includes("guardian") && !h.includes("phone")) guardian = cols[idx] || "";
           else if (h.includes("phone") || h.includes("contact") || h.includes("mobile")) phone = cols[idx] || "";
           else if (h.includes("note") || h.includes("remark")) notes = cols[idx] || "";
         });
 
         if (name && roll) {
+          const finalCode = (uniqueCode && !used.has(uniqueCode)) ? uniqueCode : generateUniqueStudentCode(used);
+          used.add(finalCode);
           db.students.push({
             id: "stu_" + Date.now() + "_" + i,
             classId: activeClass.id,
             name,
             rollNo: roll,
+            uniqueCode: finalCode,
             guardianName: guardian,
             guardianPhoneE164: phone,
             whatsappConsent: true,
@@ -902,6 +1140,90 @@ function processCsvImport() {
   reader.readAsText(file);
 }
 
+// ---------------- Notices & Homework Module (Teacher) ---------------- //
+
+function renderNotices() {
+  const activeClass = getActiveClass();
+  const container = document.getElementById("teacher-notices-list");
+  if (!container) return;
+
+  const list = (db.notices || [])
+    .filter(n => !activeClass || !n.classId || n.classId === activeClass.id)
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  if (list.length === 0) {
+    container.innerHTML = `
+      <div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-400">
+        No notices or homework posted for this class yet. Click "Publish Notice / Homework" above.
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = list.map(n => {
+    const badgeColor = n.category === 'HOMEWORK'
+      ? 'bg-amber-50 text-amber-700 border-amber-200'
+      : n.category === 'EXAM'
+      ? 'bg-rose-50 text-rose-700 border-rose-200'
+      : 'bg-indigo-50 text-indigo-700 border-indigo-200';
+    return `
+      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex items-start justify-between gap-4">
+        <div class="space-y-1.5">
+          <div class="flex items-center space-x-2">
+            <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${badgeColor}">${escapeHtml(n.category || 'NOTICE')}</span>
+            <span class="text-[11px] text-slate-400 font-medium">${escapeHtml(n.date || '')}</span>
+          </div>
+          <h4 class="font-bold text-slate-900 text-sm">${escapeHtml(n.title)}</h4>
+          <p class="text-xs text-slate-600 whitespace-pre-line leading-relaxed">${escapeHtml(n.message)}</p>
+        </div>
+        <button onclick="deleteNotice('${n.id}')" class="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition shrink-0" title="Delete Notice">
+          <i data-lucide="trash-2" class="w-4 h-4"></i>
+        </button>
+      </div>
+    `;
+  }).join("");
+
+  safeCreateIcons();
+}
+
+function handleCreateNotice(e) {
+  e.preventDefault();
+  const activeClass = getActiveClass();
+  if (!activeClass) {
+    showToast("Create a class first before publishing notices", "error");
+    return;
+  }
+  const category = document.getElementById("new-notice-category").value;
+  const title = document.getElementById("new-notice-title").value.trim();
+  const message = document.getElementById("new-notice-message").value.trim();
+  if (!title || !message) return;
+
+  db.notices.unshift({
+    id: "ntc_" + Date.now(),
+    classId: activeClass.id,
+    category,
+    title,
+    message,
+    date: getTodayIsoDate(),
+    createdAt: Date.now(),
+    authorName: db.profile.fullName || "Class Teacher"
+  });
+
+  saveDatabase();
+  closeModal('create-notice-modal');
+  e.target.reset();
+  renderNotices();
+  showToast("Notice published to Student Portal!", "success");
+}
+
+function deleteNotice(noticeId) {
+  if (!confirm("Delete this notice?")) return;
+  db.notices = db.notices.filter(n => n.id !== noticeId);
+  saveDatabase();
+  renderNotices();
+  showToast("Notice deleted", "info");
+}
+
 // ---------------- Profile & Backup ---------------- //
 
 function renderProfile() {
@@ -910,6 +1232,38 @@ function renderProfile() {
   document.getElementById("prof-school").value = p.schoolName || "";
   document.getElementById("prof-designation").value = p.designation || "";
   document.getElementById("prof-phone").value = p.phoneE164 || "";
+
+  const pinStatus = document.getElementById("prof-pin-status");
+  const pinInput = document.getElementById("prof-pin-input");
+  if (pinInput) pinInput.value = "";
+  if (pinStatus) {
+    if (p.teacherPin) {
+      pinStatus.textContent = "Protected";
+      pinStatus.className = "text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700";
+    } else {
+      pinStatus.textContent = "Not Set";
+      pinStatus.className = "text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600";
+    }
+  }
+}
+
+function saveTeacherPin() {
+  const pin = (document.getElementById("prof-pin-input")?.value || "").trim();
+  if (pin.length < 4) {
+    showToast("Please enter a PIN of at least 4 characters", "error");
+    return;
+  }
+  db.profile.teacherPin = pin;
+  saveDatabase();
+  renderProfile();
+  showToast("Teacher Mode PIN saved!", "success");
+}
+
+function clearTeacherPin() {
+  db.profile.teacherPin = "";
+  saveDatabase();
+  renderProfile();
+  showToast("Teacher Mode PIN removed", "info");
 }
 
 function saveProfileSettings() {
@@ -943,7 +1297,8 @@ function importJsonBackup(event) {
     try {
       const imported = JSON.parse(e.target.result);
       if (imported.classes && imported.students) {
-        db = imported;
+        const { db: normalized } = ensureDbIntegrity(imported);
+        db = normalized;
         saveDatabase();
         renderClassSelector();
         switchTab(currentTab);
@@ -961,12 +1316,11 @@ function importJsonBackup(event) {
 function resetAllData() {
   if (!confirm("Are you absolutely sure you want to delete your account? This will permanently wipe all classes, student rosters, exam marks, and attendance records on this device.")) return;
   localStorage.clear();
+  sessionStorage.clear();
   db = JSON.parse(JSON.stringify(defaultDb));
   saveDatabase();
   renderClassSelector();
-  
-  // Show onboarding screen
-  document.getElementById("onboarding-overlay").classList.remove("hidden");
+  logoutToPortal();
   showToast("Account deleted and database purged completely.", "success");
 }
 
@@ -1114,6 +1468,7 @@ function buildSyncPayload() {
     classId: s.classId,
     name: s.name,
     rollNo: s.rollNo,
+    uniqueCode: s.uniqueCode || "",
     guardianName: s.guardianName || "",
     guardianPhoneE164: s.guardianPhoneE164 || "",
     whatsappConsent: s.whatsappConsent !== false,
@@ -1167,12 +1522,13 @@ function buildSyncPayload() {
   return {
     syncCode: "firebase",
     timestamp: Date.now(),
-    appVersion: "1.0",
+    appVersion: "2.0",
     classes: syncClasses,
     students: syncStudents,
     attendance: syncAttendance,
     exams: syncExams,
-    marks: syncMarks
+    marks: syncMarks,
+    notices: db.notices || []
   };
 }
 
@@ -1193,16 +1549,26 @@ function ingestSyncPayload(payload) {
   }
 
   if (payload.students.length > 0) {
-    db.students = payload.students.map(s => ({
-      id: s.id,
-      classId: s.classId,
-      name: s.name,
-      rollNo: s.rollNo,
-      guardianName: s.guardianName || "",
-      guardianPhoneE164: s.guardianPhoneE164 || "",
-      whatsappConsent: s.whatsappConsent !== false,
-      notes: s.notes || ""
-    }));
+    const used = new Set();
+    db.students = payload.students.map(s => {
+      let code = (s.uniqueCode || "").trim().toUpperCase();
+      if (!code || used.has(code)) {
+        code = generateUniqueStudentCode(used);
+      } else {
+        used.add(code);
+      }
+      return {
+        id: s.id,
+        classId: s.classId,
+        name: s.name,
+        rollNo: s.rollNo,
+        uniqueCode: code,
+        guardianName: s.guardianName || "",
+        guardianPhoneE164: s.guardianPhoneE164 || "",
+        whatsappConsent: s.whatsappConsent !== false,
+        notes: s.notes || ""
+      };
+    });
   }
 
   if (payload.exams.length > 0) {
@@ -1235,6 +1601,12 @@ function ingestSyncPayload(payload) {
     });
   }
 
+  if (Array.isArray(payload.notices)) {
+    db.notices = payload.notices;
+  }
+
+  const { db: normalized } = ensureDbIntegrity(db);
+  db = normalized;
   saveDatabase();
   renderClassSelector();
   switchTab(currentTab);
@@ -1424,41 +1796,746 @@ function deleteCurrentClass() {
   showToast("Class and associated records successfully deleted.", "success");
 }
 
-// ---------------- Onboarding UI Helpers ---------------- //
+// ---------------- Pre-Login Role Portal & Auth (v2.0) ---------------- //
+
+let currentPortalMode = 'teacher';
+let currentStudentTab = 'dashboard';
+let studentCalYear = new Date().getFullYear();
+let studentCalMonth = new Date().getMonth();
+let studentNoticeFilter = 'ALL';
+
+function getSession() {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function setSession(sessionObj) {
+  if (!sessionObj) {
+    sessionStorage.removeItem(SESSION_KEY);
+  } else {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(sessionObj));
+  }
+}
+
+function getStoredStudentPass() {
+  try {
+    const raw = localStorage.getItem(STUDENT_PASS_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function showAuthPortal(mode = 'teacher') {
+  document.getElementById("teacher-app-shell")?.classList.add("hidden");
+  document.getElementById("student-app-shell")?.classList.add("hidden");
+  document.getElementById("auth-portal-overlay")?.classList.remove("hidden");
+
+  // Configure teacher panel based on whether profile exists
+  const hasTeacher = Boolean((db.profile.fullName || "").trim());
+  const existingBox = document.getElementById("portal-teacher-existing");
+  const onboardBox = document.getElementById("portal-teacher-onboard");
+  const pinGroup = document.getElementById("portal-teacher-pin-group");
+  const lockBadge = document.getElementById("portal-teacher-lock-badge");
+
+  if (hasTeacher) {
+    existingBox?.classList.remove("hidden");
+    onboardBox?.classList.add("hidden");
+    document.getElementById("portal-teacher-initial").textContent = db.profile.fullName.charAt(0).toUpperCase();
+    document.getElementById("portal-teacher-name").textContent = db.profile.fullName;
+    document.getElementById("portal-teacher-school").textContent = db.profile.schoolName || "AttendMark Academy";
+    if (db.profile.teacherPin) {
+      pinGroup?.classList.remove("hidden");
+      lockBadge?.classList.remove("hidden");
+    } else {
+      pinGroup?.classList.add("hidden");
+      lockBadge?.classList.add("hidden");
+    }
+  } else {
+    existingBox?.classList.add("hidden");
+    onboardBox?.classList.remove("hidden");
+    lockBadge?.classList.add("hidden");
+  }
+
+  // Clear errors & inputs
+  const tErr = document.getElementById("portal-teacher-error");
+  const sErr = document.getElementById("portal-student-error");
+  if (tErr) { tErr.textContent = ""; tErr.classList.add("hidden"); }
+  if (sErr) { sErr.textContent = ""; sErr.classList.add("hidden"); }
+  const pinInput = document.getElementById("portal-teacher-pin-input");
+  if (pinInput) pinInput.value = "";
+
+  const pass = getStoredStudentPass();
+  const statusEl = document.getElementById("portal-student-data-status");
+  if (statusEl) {
+    if (db.students.length > 0) {
+      statusEl.textContent = `${db.students.length} student record(s) available locally on this device.`;
+    } else if (pass && pass.student) {
+      statusEl.textContent = `Loaded Student Pass for ${pass.student.name}. Enter your Unique No. above to unlock.`;
+    } else {
+      statusEl.textContent = "";
+    }
+  }
+
+  selectPortalMode(mode);
+  safeCreateIcons();
+}
+
+function selectPortalMode(mode) {
+  currentPortalMode = mode;
+  const btnT = document.getElementById("portal-btn-teacher");
+  const btnS = document.getElementById("portal-btn-student");
+  const panelT = document.getElementById("portal-panel-teacher");
+  const panelS = document.getElementById("portal-panel-student");
+
+  if (mode === 'teacher') {
+    if (btnT) btnT.className = "p-3.5 rounded-2xl border-2 border-indigo-600 bg-indigo-50/70 text-left transition flex flex-col space-y-1";
+    if (btnS) btnS.className = "p-3.5 rounded-2xl border-2 border-slate-200 bg-white hover:border-slate-300 text-left transition flex flex-col space-y-1";
+    panelT?.classList.remove("hidden");
+    panelS?.classList.add("hidden");
+  } else {
+    if (btnS) btnS.className = "p-3.5 rounded-2xl border-2 border-sky-600 bg-sky-50/70 text-left transition flex flex-col space-y-1";
+    if (btnT) btnT.className = "p-3.5 rounded-2xl border-2 border-slate-200 bg-white hover:border-slate-300 text-left transition flex flex-col space-y-1";
+    panelS?.classList.remove("hidden");
+    panelT?.classList.add("hidden");
+  }
+  safeCreateIcons();
+}
+
+function handleTeacherPortalLogin(e) {
+  e.preventDefault();
+  const errEl = document.getElementById("portal-teacher-error");
+  if (db.profile.teacherPin) {
+    const entered = (document.getElementById("portal-teacher-pin-input")?.value || "").trim();
+    if (entered !== db.profile.teacherPin) {
+      if (errEl) {
+        errEl.textContent = "Incorrect Teacher Passcode / PIN. Please try again.";
+        errEl.classList.remove("hidden");
+      }
+      return;
+    }
+  }
+  if (errEl) errEl.classList.add("hidden");
+  enterTeacherMode();
+}
 
 function handleOnboardLocal(e) {
   e.preventDefault();
   const name = document.getElementById("onboard-name").value.trim();
   const school = document.getElementById("onboard-school").value.trim();
+  const pin = (document.getElementById("onboard-pin")?.value || "").trim();
   if (!name || !school) return;
-  
+
   db.profile.fullName = name;
   db.profile.schoolName = school;
+  db.profile.teacherPin = pin;
   saveDatabase();
-  
-  document.getElementById("onboarding-overlay").classList.add("hidden");
-  showToast("Profile set up successfully!", "success");
+
+  showToast("Teacher profile set up successfully!", "success");
+  enterTeacherMode();
+}
+
+function enterTeacherMode() {
+  setSession({ role: 'teacher' });
+  document.getElementById("auth-portal-overlay")?.classList.add("hidden");
+  document.getElementById("student-app-shell")?.classList.add("hidden");
+  document.getElementById("teacher-app-shell")?.classList.remove("hidden");
   renderClassSelector();
   switchTab('dashboard');
+  safeCreateIcons();
+}
+
+function verifyAndFindStudentByCode(rawCode) {
+  const code = (rawCode || "").trim().toUpperCase();
+  if (!code) return null;
+
+  // 1. Check local db.students
+  const dbMatch = db.students.find(s => (s.uniqueCode || "").trim().toUpperCase() === code);
+  if (dbMatch) {
+    return { source: 'db', studentId: dbMatch.id, student: dbMatch };
+  }
+
+  // 2. Check imported scoped Student Pass
+  const pass = getStoredStudentPass();
+  if (pass && pass.student && (pass.student.uniqueCode || "").trim().toUpperCase() === code) {
+    return { source: 'pass', studentId: pass.student.id, student: pass.student };
+  }
+
+  return null;
+}
+
+function handleStudentPortalLogin(e) {
+  e.preventDefault();
+  const input = document.getElementById("portal-student-code-input");
+  const errEl = document.getElementById("portal-student-error");
+  const code = (input?.value || "").trim().toUpperCase();
+
+  const match = verifyAndFindStudentByCode(code);
+  if (!match) {
+    if (errEl) {
+      errEl.textContent = "No student found with that Unique Number. Check your code or import the Student Pass / Sync from your teacher.";
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+
+  if (errEl) errEl.classList.add("hidden");
+  enterStudentMode(match.studentId, match.source);
+}
+
+function enterStudentMode(studentId, source = 'db') {
+  setSession({ role: 'student', studentId, source });
+  document.getElementById("auth-portal-overlay")?.classList.add("hidden");
+  document.getElementById("teacher-app-shell")?.classList.add("hidden");
+  document.getElementById("student-app-shell")?.classList.remove("hidden");
+  switchStudentTab('dashboard');
+  safeCreateIcons();
+}
+
+function logoutToPortal() {
+  setSession(null);
+  showAuthPortal('teacher');
+}
+
+function toggleStudentCloudLookup() {
+  document.getElementById("portal-student-cloud-box")?.classList.toggle("hidden");
+}
+
+function importStudentPortalJson(event, stayInStudentMode = false) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      const data = JSON.parse(e.target.result);
+      if (data && data.type === "attendmark_student_pass_v2" && data.student) {
+        localStorage.setItem(STUDENT_PASS_KEY, JSON.stringify(data));
+        const statusEl = document.getElementById("portal-student-data-status");
+        if (statusEl) statusEl.textContent = `Student Pass loaded for ${data.student.name}. Enter your Unique No. to verify.`;
+        showToast("Student Pass imported! Enter your Unique No. to verify.", "success");
+        if (stayInStudentMode) {
+          const sess = getSession();
+          if (sess && sess.role === 'student') {
+            enterStudentMode(data.student.id, 'pass');
+          }
+        }
+      } else if (data && data.classes && data.students) {
+        const { db: normalized } = ensureDbIntegrity(data);
+        db = normalized;
+        saveDatabase();
+        const statusEl = document.getElementById("portal-student-data-status");
+        if (statusEl) statusEl.textContent = `Class data loaded (${db.students.length} students). Enter your Unique No. above.`;
+        showToast("Teacher backup loaded! Enter your Unique No. to enter.", "success");
+        if (stayInStudentMode) {
+          const sess = getSession();
+          if (sess && sess.role === 'student') {
+            switchStudentTab(currentStudentTab);
+          }
+        }
+      } else {
+        showToast("Unrecognized JSON file. Ask your teacher for a Student Pass or Backup JSON.", "error");
+      }
+    } catch (err) {
+      showToast("Failed to read JSON: " + err.message, "error");
+    }
+  };
+  reader.readAsText(file);
+}
+
+async function syncForStudentLogin() {
+  const proj = (document.getElementById("portal-student-firebase-proj")?.value || "").trim();
+  const key = (document.getElementById("portal-student-firebase-key")?.value || "").trim();
+  const statusEl = document.getElementById("portal-student-data-status");
+  if (!proj) {
+    showToast("Enter your Teacher's Firebase Project ID", "error");
+    return;
+  }
+  setStoredFirebaseConfig(proj, key);
+  if (statusEl) statusEl.textContent = "Fetching class records...";
+  try {
+    const url = getFirestoreUrl(proj, "attendmark_sync/main_data", key);
+    const resp = await fetch(url, { method: "GET" });
+    if (!resp.ok) throw new Error(`Sync failed (${resp.status})`);
+    const doc = await resp.json();
+    const rawJson = doc.fields?.payloadJson?.stringValue;
+    if (!rawJson) throw new Error("No class data found in Firebase");
+    const payload = JSON.parse(rawJson);
+    ingestSyncPayload(payload);
+    if (statusEl) statusEl.textContent = `Synced ${db.students.length} students. Enter your Unique No. above to enter.`;
+    showToast("Class data synced! Enter your Unique No. to log in.", "success");
+  } catch (err) {
+    if (statusEl) statusEl.textContent = err.message;
+    showToast(err.message, "error");
+  }
+}
+
+// ---------------- Student Portal Context & Views (v2.0) ---------------- //
+
+function getStudentPortalContext() {
+  const sess = getSession();
+  if (!sess || sess.role !== 'student') return null;
+
+  if (sess.source === 'pass') {
+    const pass = getStoredStudentPass();
+    if (!pass || !pass.student) return null;
+    const examList = pass.exams || [];
+    const marksArr = (pass.studentMarks || []).map(sm => ({
+      examId: sm.examId,
+      studentId: pass.student.id,
+      marksObtained: sm.marksObtained,
+      rank: sm.rank || 1,
+      totalStudents: pass.totalStudents || 1
+    }));
+    const examRanksByExamId = {};
+    (pass.studentMarks || []).forEach(sm => {
+      examRanksByExamId[sm.examId] = sm.rank || 1;
+    });
+    return {
+      student: pass.student,
+      cls: pass.classInfo || { id: pass.student.classId, name: "Class", section: "A", academicYear: "2024-2025" },
+      teacher: pass.teacher || { fullName: "Class Teacher", schoolName: "AttendMark Academy", designation: "", phoneE164: "" },
+      exams: examList,
+      marks: marksArr,
+      attendanceByDate: pass.studentAttendance || {},
+      notices: pass.notices || [],
+      overallRank: pass.overallRank || 1,
+      totalStudents: pass.totalStudents || 1,
+      examRanksByExamId
+    };
+  }
+
+  const student = db.students.find(s => s.id === sess.studentId);
+  if (!student) return null;
+  const cls = db.classes.find(c => c.id === student.classId) || { id: student.classId, name: "Class", section: "A", academicYear: "2024-2025" };
+  const classStudents = db.students.filter(s => s.classId === cls.id);
+  const exams = db.exams.filter(e => e.classId === cls.id);
+  const marks = db.marks.filter(m => m.studentId === student.id);
+
+  // Exam ranks
+  const examRanksByExamId = {};
+  exams.forEach(ex => {
+    const map = getMarksMapForExam(ex.id);
+    const sorted = classStudents.map(cs => ({
+      id: cs.id,
+      score: map[cs.id] !== undefined ? map[cs.id] : 0
+    })).sort((a, b) => b.score - a.score);
+    const idx = sorted.findIndex(r => r.id === student.id);
+    examRanksByExamId[ex.id] = idx >= 0 ? idx + 1 : 1;
+  });
+
+  // Overall rank
+  const overallTotals = classStudents.map(cs => {
+    let sum = 0;
+    exams.forEach(ex => {
+      const m = db.marks.find(mk => mk.examId === ex.id && mk.studentId === cs.id);
+      sum += m ? Number(m.marksObtained) || 0 : 0;
+    });
+    return { id: cs.id, sum };
+  }).sort((a, b) => b.sum - a.sum);
+  const overallRank = Math.max(1, overallTotals.findIndex(o => o.id === student.id) + 1);
+
+  // Scoped attendance by date
+  const attendanceByDate = {};
+  Object.keys(db.attendance || {}).forEach(key => {
+    if (key.endsWith(`_${cls.id}`) && db.attendance[key][student.id]) {
+      const dateIso = key.split("_")[0];
+      attendanceByDate[dateIso] = db.attendance[key][student.id];
+    }
+  });
+
+  const notices = (db.notices || []).filter(n => !n.classId || n.classId === cls.id);
+
+  return {
+    student,
+    cls,
+    teacher: db.profile,
+    exams,
+    marks,
+    attendanceByDate,
+    notices,
+    overallRank,
+    totalStudents: Math.max(1, classStudents.length),
+    examRanksByExamId
+  };
+}
+
+function switchStudentTab(tabId) {
+  currentStudentTab = tabId;
+  const tabs = ['dashboard', 'attendance', 'marks', 'notices', 'profile'];
+  tabs.forEach(t => {
+    const el = document.getElementById(`stu-tab-${t}`);
+    const navDesktop = document.getElementById(`stu-nav-${t}`);
+    const navMob = document.getElementById(`stu-mob-nav-${t}`);
+    if (t === tabId) {
+      el?.classList.remove('hidden');
+      if (navDesktop) navDesktop.className = "stu-nav-btn w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl font-bold text-sm bg-sky-50 text-sky-700 shadow-sm";
+      if (navMob) navMob.className = "flex flex-col items-center py-1 px-2 text-sky-600 font-bold transition";
+    } else {
+      el?.classList.add('hidden');
+      if (navDesktop) navDesktop.className = "stu-nav-btn w-full flex items-center space-x-3 px-3.5 py-2.5 rounded-xl font-medium text-sm text-slate-600 hover:bg-slate-50 transition";
+      if (navMob) navMob.className = "flex flex-col items-center py-1 px-2 text-slate-400 transition";
+    }
+  });
+
+  renderStudentHeader();
+  if (tabId === 'dashboard') renderStudentDashboard();
+  if (tabId === 'attendance') renderStudentAttendance();
+  if (tabId === 'marks') renderStudentMarks();
+  if (tabId === 'notices') renderStudentNotices();
+  if (tabId === 'profile') renderStudentProfile();
+  safeCreateIcons();
+}
+
+function renderStudentHeader() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+  document.getElementById("stu-header-code").textContent = ctx.student.uniqueCode || "-";
+  document.getElementById("stu-header-initial").textContent = (ctx.student.name || "S").charAt(0).toUpperCase();
+  document.getElementById("stu-header-name").textContent = ctx.student.name;
+  document.getElementById("stu-header-class").textContent = `${ctx.cls.name} (${ctx.cls.section || 'A'})`;
+}
+
+function computeStudentMetrics(ctx) {
+  const dates = Object.keys(ctx.attendanceByDate).sort().reverse();
+  let present = 0, absent = 0, late = 0, excused = 0;
+  dates.forEach(d => {
+    const st = ctx.attendanceByDate[d];
+    if (st === "PRESENT") present++;
+    else if (st === "ABSENT") absent++;
+    else if (st === "LATE") late++;
+    else if (st === "EXCUSED") excused++;
+  });
+  const totalDays = dates.length;
+  const attendedDays = present + late;
+  const attPct = totalDays > 0 ? Math.round((attendedDays / totalDays) * 100) : 0;
+
+  let totalMax = 0, totalObtained = 0;
+  ctx.exams.forEach(ex => {
+    totalMax += Number(ex.maxMarks) || 0;
+    const mk = ctx.marks.find(m => m.examId === ex.id);
+    totalObtained += mk ? Number(mk.marksObtained) || 0 : 0;
+  });
+  const overallPct = totalMax > 0 ? (totalObtained / totalMax) * 100 : 0;
+  const overallGrade = ctx.exams.length > 0 ? getGrade(overallPct) : "-";
+
+  return { dates, present, absent, late, excused, totalDays, attendedDays, attPct, totalMax, totalObtained, overallPct, overallGrade };
+}
+
+function renderStudentDashboard() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+  const m = computeStudentMetrics(ctx);
+
+  document.getElementById("stu-dash-badge").textContent = `Roll No ${ctx.student.rollNo} • Unique ID ${ctx.student.uniqueCode}`;
+  document.getElementById("stu-dash-name").textContent = ctx.student.name;
+  document.getElementById("stu-dash-subtitle").textContent = `${ctx.cls.name} (${ctx.cls.section || 'A'}) • ${ctx.teacher.schoolName || 'AttendMark Academy'}`;
+
+  document.getElementById("stu-stat-att-pct").textContent = `${m.attPct}%`;
+  document.getElementById("stu-stat-att-count").textContent = `${m.attendedDays} / ${m.totalDays}`;
+  document.getElementById("stu-stat-grade").textContent = m.overallGrade === "-" ? "-" : `${m.overallGrade} (${m.overallPct.toFixed(1)}%)`;
+  document.getElementById("stu-stat-rank").textContent = ctx.exams.length > 0 ? `#${ctx.overallRank} / ${ctx.totalStudents}` : "-";
+
+  // Recent Attendance
+  const attEl = document.getElementById("stu-dash-recent-att");
+  if (m.dates.length === 0) {
+    attEl.innerHTML = `<p class="text-xs text-slate-400 py-4 text-center">No attendance records yet.</p>`;
+  } else {
+    attEl.innerHTML = m.dates.slice(0, 5).map(d => {
+      const st = ctx.attendanceByDate[d];
+      const badge = st === "PRESENT" ? "bg-emerald-100 text-emerald-700" : st === "ABSENT" ? "bg-rose-100 text-rose-700" : st === "LATE" ? "bg-amber-100 text-amber-700" : "bg-purple-100 text-purple-700";
+      return `
+        <div class="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 text-xs">
+          <span class="font-semibold text-slate-700">${escapeHtml(d)}</span>
+          <span class="px-2 py-0.5 rounded-full font-bold text-[10px] ${badge}">${escapeHtml(st)}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // Recent Notices
+  const ntcEl = document.getElementById("stu-dash-recent-notices");
+  const sortedNotices = [...ctx.notices].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  if (sortedNotices.length === 0) {
+    ntcEl.innerHTML = `<p class="text-xs text-slate-400 py-4 text-center">No notices from teacher yet.</p>`;
+  } else {
+    ntcEl.innerHTML = sortedNotices.slice(0, 3).map(n => `
+      <div class="p-3 rounded-xl bg-slate-50 border border-slate-100 text-xs space-y-1">
+        <div class="flex items-center justify-between">
+          <span class="font-bold text-indigo-700">${escapeHtml(n.category || 'NOTICE')}</span>
+          <span class="text-[10px] text-slate-400">${escapeHtml(n.date || '')}</span>
+        </div>
+        <p class="font-bold text-slate-800">${escapeHtml(n.title)}</p>
+      </div>
+    `).join("");
+  }
+}
+
+function shiftStudentCalendarMonth(delta) {
+  studentCalMonth += delta;
+  if (studentCalMonth < 0) {
+    studentCalMonth = 11;
+    studentCalYear--;
+  } else if (studentCalMonth > 11) {
+    studentCalMonth = 0;
+    studentCalYear++;
+  }
+  renderStudentAttendance();
+}
+
+function renderStudentAttendance() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+  const m = computeStudentMetrics(ctx);
+
+  document.getElementById("stu-att-present").textContent = m.present;
+  document.getElementById("stu-att-absent").textContent = m.absent;
+  document.getElementById("stu-att-late").textContent = m.late;
+  document.getElementById("stu-att-excused").textContent = m.excused;
+
+  // Calendar render
+  const monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  document.getElementById("stu-cal-month-label").textContent = `${monthNames[studentCalMonth]} ${studentCalYear}`;
+
+  const calGrid = document.getElementById("stu-att-calendar");
+  const daysHeader = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    .map(d => `<div class="py-1 font-bold text-[10px] text-slate-400 uppercase">${d}</div>`).join("");
+
+  const firstDay = new Date(studentCalYear, studentCalMonth, 1).getDay();
+  const daysInMonth = new Date(studentCalYear, studentCalMonth + 1, 0).getDate();
+  let cells = daysHeader;
+
+  for (let i = 0; i < firstDay; i++) {
+    cells += `<div></div>`;
+  }
+  for (let day = 1; day <= daysInMonth; day++) {
+    const mm = String(studentCalMonth + 1).padStart(2, '0');
+    const dd = String(day).padStart(2, '0');
+    const iso = `${studentCalYear}-${mm}-${dd}`;
+    const st = ctx.attendanceByDate[iso];
+    let cls = "bg-slate-50 text-slate-600 border-slate-100";
+    if (st === "PRESENT") cls = "bg-emerald-500 text-white border-emerald-600 font-bold";
+    else if (st === "ABSENT") cls = "bg-rose-500 text-white border-rose-600 font-bold";
+    else if (st === "LATE") cls = "bg-amber-500 text-white border-amber-600 font-bold";
+    else if (st === "EXCUSED") cls = "bg-purple-500 text-white border-purple-600 font-bold";
+    cells += `<div class="py-2 rounded-lg border ${cls}" title="${iso}${st ? ': ' + st : ''}">${day}</div>`;
+  }
+  calGrid.innerHTML = cells;
+
+  // History table
+  const tbody = document.getElementById("stu-att-history-tbody");
+  if (m.dates.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="3" class="py-8 text-center text-xs text-slate-400">No attendance logged yet.</td></tr>`;
+  } else {
+    tbody.innerHTML = m.dates.map(d => {
+      const st = ctx.attendanceByDate[d];
+      const dayName = new Date(d + "T00:00:00").toLocaleDateString(undefined, { weekday: 'short' });
+      const badge = st === "PRESENT" ? "bg-emerald-100 text-emerald-700" : st === "ABSENT" ? "bg-rose-100 text-rose-700" : st === "LATE" ? "bg-amber-100 text-amber-700" : "bg-purple-100 text-purple-700";
+      return `
+        <tr>
+          <td class="py-2.5 px-4 font-mono text-xs font-semibold text-slate-700">${escapeHtml(d)}</td>
+          <td class="py-2.5 px-4 text-xs text-slate-500">${escapeHtml(dayName)}</td>
+          <td class="py-2.5 px-4 text-right">
+            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${badge}">${escapeHtml(st)}</span>
+          </td>
+        </tr>
+      `;
+    }).join("");
+  }
+}
+
+function renderStudentMarks() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+  const m = computeStudentMetrics(ctx);
+
+  document.getElementById("stu-marks-summary-line").textContent = ctx.exams.length > 0
+    ? `Total: ${m.totalObtained} / ${m.totalMax} (${m.overallPct.toFixed(1)}%) • Overall Grade: ${m.overallGrade} • Class Rank: #${ctx.overallRank} of ${ctx.totalStudents}`
+    : "No exams recorded yet.";
+
+  const tbody = document.getElementById("stu-marks-tbody");
+  if (ctx.exams.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-8 text-center text-xs text-slate-400">No exam assessments available yet.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = ctx.exams.map(ex => {
+    const entry = ctx.marks.find(mk => mk.examId === ex.id);
+    const score = entry ? Number(entry.marksObtained) || 0 : 0;
+    const pct = ex.maxMarks > 0 ? (score / ex.maxMarks) * 100 : 0;
+    const grade = getGrade(pct);
+    const rank = ctx.examRanksByExamId[ex.id] || 1;
+    return `
+      <tr class="hover:bg-slate-50/60">
+        <td class="py-3 px-4 font-bold text-slate-800">${escapeHtml(ex.name)}</td>
+        <td class="py-3 px-4 text-xs text-slate-500">${escapeHtml((ex.examType || 'EXAM').replace('_', ' '))} &bull; ${escapeHtml(ex.date || ex.dateIso || 'N/A')}</td>
+        <td class="py-3 px-4 text-center font-bold text-slate-900">${score} / ${ex.maxMarks}</td>
+        <td class="py-3 px-4 text-center font-bold text-xs ${pct >= 50 ? 'text-indigo-600' : 'text-rose-600'}">${pct.toFixed(1)}%</td>
+        <td class="py-3 px-4 text-center"><span class="px-2 py-0.5 rounded-full text-xs font-extrabold bg-indigo-50 text-indigo-700">${grade}</span></td>
+        <td class="py-3 px-4 text-center font-mono text-xs font-bold text-slate-600">#${rank}</td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function openMyReportCard() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+
+  document.getElementById("rep-school-name").textContent = ctx.teacher.schoolName || "AttendMark Academy";
+  document.getElementById("rep-academic-year").textContent = `Session: ${ctx.cls.academicYear || "2024-2025"}`;
+  document.getElementById("rep-student-name").textContent = ctx.student.name;
+  document.getElementById("rep-student-roll").textContent = ctx.student.rollNo;
+  document.getElementById("rep-class-name").textContent = `${ctx.cls.name} (${ctx.cls.section || 'Sec A'})`;
+  document.getElementById("rep-student-phone").textContent = ctx.student.guardianPhoneE164 || "-";
+  document.getElementById("rep-teacher-signature").textContent = ctx.teacher.fullName || "Class Teacher";
+
+  const tbody = document.getElementById("rep-marks-tbody");
+  let totalMax = 0, totalObtained = 0;
+
+  if (ctx.exams.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="6" class="py-4 text-center text-xs text-slate-400">No exams registered.</td></tr>`;
+  } else {
+    tbody.innerHTML = ctx.exams.map(ex => {
+      const entry = ctx.marks.find(m => m.examId === ex.id);
+      const score = entry ? Number(entry.marksObtained) || 0 : 0;
+      totalMax += Number(ex.maxMarks) || 0;
+      totalObtained += score;
+      const pct = ex.maxMarks > 0 ? (score / ex.maxMarks) * 100 : 0;
+      const grade = getGrade(pct);
+      const passed = pct >= 33.0;
+      return `
+        <tr>
+          <td class="py-2.5 px-3 font-semibold text-slate-800">${escapeHtml(ex.name)}</td>
+          <td class="py-2.5 px-3 text-center">${ex.maxMarks}</td>
+          <td class="py-2.5 px-3 text-center font-bold">${score}</td>
+          <td class="py-2.5 px-3 text-center">${pct.toFixed(1)}%</td>
+          <td class="py-2.5 px-3 text-center font-bold">${grade}</td>
+          <td class="py-2.5 px-3 text-center font-semibold ${passed ? 'text-emerald-700' : 'text-rose-700'}">${passed ? 'Passed' : 'Needs Work'}</td>
+        </tr>
+      `;
+    }).join("");
+  }
+
+  const overallPct = totalMax > 0 ? (totalObtained / totalMax) * 100 : 0;
+  document.getElementById("rep-total-max").textContent = totalMax;
+  document.getElementById("rep-total-obtained").textContent = totalObtained;
+  document.getElementById("rep-total-pct").textContent = `${overallPct.toFixed(1)}%`;
+  document.getElementById("rep-total-grade").textContent = getGrade(overallPct);
+  document.getElementById("rep-total-status").textContent = overallPct >= 33.0 ? "PASSED" : "NEEDS WORK";
+
+  openModal('printable-report-modal');
+}
+
+function setStudentNoticeFilter(cat) {
+  studentNoticeFilter = cat;
+  ['ALL', 'HOMEWORK', 'EXAM', 'NOTICE'].forEach(c => {
+    const btn = document.getElementById(`stu-nf-${c}`);
+    if (btn) {
+      btn.className = c === cat
+        ? "px-3 py-1.5 text-xs font-bold rounded-lg bg-sky-600 text-white"
+        : "px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 text-slate-600";
+    }
+  });
+  renderStudentNotices();
+}
+
+function renderStudentNotices() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+
+  document.getElementById("stu-teacher-name").textContent = ctx.teacher.fullName || "Class Teacher";
+  document.getElementById("stu-teacher-school").textContent = ctx.teacher.schoolName || "AttendMark Academy";
+  document.getElementById("stu-teacher-contact").textContent = [ctx.teacher.designation, ctx.teacher.phoneE164].filter(Boolean).join(" • ") || "-";
+
+  const container = document.getElementById("stu-notices-list");
+  let list = [...ctx.notices].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  if (studentNoticeFilter !== 'ALL') {
+    list = list.filter(n => (n.category || 'NOTICE') === studentNoticeFilter);
+  }
+
+  if (list.length === 0) {
+    container.innerHTML = `<div class="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-400">No notices in this category yet.</div>`;
+    return;
+  }
+
+  container.innerHTML = list.map(n => {
+    const badgeColor = n.category === 'HOMEWORK'
+      ? 'bg-amber-50 text-amber-700 border-amber-200'
+      : n.category === 'EXAM'
+      ? 'bg-rose-50 text-rose-700 border-rose-200'
+      : 'bg-sky-50 text-sky-700 border-sky-200';
+    return `
+      <div class="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-1.5">
+        <div class="flex items-center justify-between">
+          <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${badgeColor}">${escapeHtml(n.category || 'NOTICE')}</span>
+          <span class="text-[11px] text-slate-400">${escapeHtml(n.date || '')}</span>
+        </div>
+        <h4 class="font-bold text-slate-900 text-sm">${escapeHtml(n.title)}</h4>
+        <p class="text-xs text-slate-600 whitespace-pre-line leading-relaxed">${escapeHtml(n.message)}</p>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderStudentProfile() {
+  const ctx = getStudentPortalContext();
+  if (!ctx) return;
+  document.getElementById("stu-prof-code").textContent = ctx.student.uniqueCode || "-";
+  document.getElementById("stu-prof-name").textContent = ctx.student.name;
+  document.getElementById("stu-prof-roll").textContent = ctx.student.rollNo;
+  document.getElementById("stu-prof-class").textContent = `${ctx.cls.name} (${ctx.cls.section || 'A'})`;
+  document.getElementById("stu-prof-year").textContent = ctx.cls.academicYear || "2024-2025";
+  document.getElementById("stu-prof-guardian").textContent = ctx.student.guardianName || "-";
+  document.getElementById("stu-prof-phone").textContent = ctx.student.guardianPhoneE164 || "-";
+}
+
+async function refreshStudentCloudSync() {
+  const stored = getStoredFirebaseConfig();
+  if (!stored.projectId) {
+    showToast("No Teacher Firebase Project ID configured on this device", "info");
+    return;
+  }
+  try {
+    const url = getFirestoreUrl(stored.projectId, "attendmark_sync/main_data", stored.apiKey);
+    const resp = await fetch(url, { method: "GET" });
+    if (!resp.ok) throw new Error(`Sync failed (${resp.status})`);
+    const doc = await resp.json();
+    const rawJson = doc.fields?.payloadJson?.stringValue;
+    if (!rawJson) throw new Error("No data in cloud sync");
+    ingestSyncPayload(JSON.parse(rawJson));
+    switchStudentTab(currentStudentTab);
+    showToast("Student records refreshed!", "success");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 // ---------------- Initialize App on Page Load ---------------- //
 
 window.addEventListener("DOMContentLoaded", () => {
-  // Splash Screen Fade Out
   setTimeout(() => {
     const splash = document.getElementById("splash-screen");
     if (splash) {
       splash.classList.add("opacity-0", "pointer-events-none");
       setTimeout(() => splash.remove(), 700);
     }
-    
-    // Check if onboarded / has data
-    if (!db.profile.fullName && db.classes.length === 0) {
-      document.getElementById("onboarding-overlay").classList.remove("hidden");
+
+    const sess = getSession();
+    if (sess && sess.role === 'teacher' && (db.profile.fullName || "").trim()) {
+      enterTeacherMode();
+    } else if (sess && sess.role === 'student' && sess.studentId) {
+      const ctx = getStudentPortalContext();
+      if (ctx) {
+        enterStudentMode(sess.studentId, sess.source || 'db');
+      } else {
+        showAuthPortal('student');
+      }
+    } else {
+      showAuthPortal('teacher');
     }
   }, 1500);
-
-  renderClassSelector();
-  switchTab('dashboard');
 });
