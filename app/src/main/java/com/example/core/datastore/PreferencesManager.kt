@@ -47,6 +47,17 @@ class PreferencesManager(private val context: Context) {
         val KEY_LAST_SYNC_TIME = stringPreferencesKey("last_sync_time")
         val KEY_LAST_SYNC_TIMESTAMP = longPreferencesKey("last_sync_timestamp")
         val KEY_STUDENT_PASS_JSON = stringPreferencesKey("student_pass_json")
+        val KEY_TEACHER_ACCOUNTS_JSON = stringPreferencesKey("teacher_accounts_json")
+    }
+
+    val teacherAccountsJsonFlow: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[KEY_TEACHER_ACCOUNTS_JSON] ?: "{}"
+    }
+
+    suspend fun saveTeacherAccountsJson(json: String) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_TEACHER_ACCOUNTS_JSON] = json
+        }
     }
 
     val studentPassJsonFlow: Flow<String> = context.dataStore.data.map { prefs ->

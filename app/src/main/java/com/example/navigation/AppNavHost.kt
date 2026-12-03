@@ -164,7 +164,10 @@ fun AppNavHost(
                         }
                     },
                     onNeedsTeacherOnboarding = {
-                        navController.navigate(Screen.Onboarding.route)
+                        scope.launch {
+                            repository.prepareNewTeacherRegistration()
+                            navController.navigate(Screen.Onboarding.route)
+                        }
                     },
                     onEnterStudentMode = { studentId, source ->
                         navController.navigate(Screen.StudentPortal.createRoute(studentId, source)) {
@@ -198,8 +201,11 @@ fun AppNavHost(
                     onNavigateToStudents = { navController.navigate(Screen.Students.route) },
                     onNavigateToNotices = { navController.navigate(Screen.Notices.route) },
                     onSwitchMode = {
-                        navController.navigate(Screen.RoleSelection.route) {
-                            popUpTo(0) { inclusive = true }
+                        scope.launch {
+                            repository.saveCurrentTeacherSnapshot()
+                            navController.navigate(Screen.RoleSelection.route) {
+                                popUpTo(0) { inclusive = true }
+                            }
                         }
                     }
                 )
@@ -272,8 +278,11 @@ fun AppNavHost(
                         }
                     },
                     onSwitchMode = {
-                        navController.navigate(Screen.RoleSelection.route) {
-                            popUpTo(0) { inclusive = true }
+                        scope.launch {
+                            repository.saveCurrentTeacherSnapshot()
+                            navController.navigate(Screen.RoleSelection.route) {
+                                popUpTo(0) { inclusive = true }
+                            }
                         }
                     }
                 )
@@ -293,8 +302,11 @@ fun AppNavHost(
                     studentId = studentId,
                     source = source,
                     onSwitchMode = {
-                        navController.navigate(Screen.RoleSelection.route) {
-                            popUpTo(0) { inclusive = true }
+                        scope.launch {
+                            repository.saveCurrentTeacherSnapshot()
+                            navController.navigate(Screen.RoleSelection.route) {
+                                popUpTo(0) { inclusive = true }
+                            }
                         }
                     }
                 )

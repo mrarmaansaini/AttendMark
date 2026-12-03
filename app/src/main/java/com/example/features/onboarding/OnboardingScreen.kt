@@ -92,7 +92,10 @@ fun OnboardingScreen(
         }
     }
 
-    val isFormValid = fullName.trim().isNotBlank() && (rawPhone.isBlank() || phoneValidation.isValid)
+    var emailError by remember { mutableStateOf("") }
+    val isFormValid = fullName.trim().isNotBlank() &&
+        email.trim().contains("@") &&
+        (rawPhone.isBlank() || phoneValidation.isValid)
 
     if (showCountryDialog) {
         CountryCodePickerDialog(
@@ -261,13 +264,25 @@ fun OnboardingScreen(
 
         OutlinedTextField(
             value = email,
-            onValueChange = { email = it },
-            label = { Text("Email (Optional)") },
+            onValueChange = {
+                email = it
+                emailError = ""
+            },
+            label = { Text("Teacher Email ID (Unique ID) *") },
+            placeholder = { Text("e.g. teacher@school.edu") },
             leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
             modifier = Modifier.fillMaxWidth()
         )
+        if (emailError.isNotBlank()) {
+            Text(
+                text = emailError,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.align(Alignment.Start).padding(top = 4.dp)
+            )
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
 
@@ -317,9 +332,9 @@ fun OnboardingScreen(
 
         Spacer(modifier = Modifier.height(28.dp))
 
-        if (fullName.trim().isEmpty()) {
+        if (fullName.trim().isEmpty() || !email.trim().contains("@")) {
             Text(
-                text = "Enter your full name above to get started",
+                text = "Enter your full name and valid unique Email ID above to get started",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 8.dp)
@@ -343,10 +358,16 @@ fun OnboardingScreen(
                     } else {
                         ""
                     }
+                    val normalizedEmail = email.trim().lowercase()
+                    val existing = repository.getSavedTeacherAccounts()
+                    if (existing.any { it.key == normalizedEmail }) {
+                        emailError = "This Email ID is already registered on this device."
+                        return@launch
+                    }
                     val profile = TeacherProfile(
                         fullName = fullName.trim(),
                         phoneE164 = phoneToSave,
-                        email = email.trim(),
+                        email = normalizedEmail,
                         schoolName = schoolName.trim(),
                         designation = designation.trim(),
                         preferredWhatsAppApp = preferredApp,
@@ -362,6 +383,7 @@ fun OnboardingScreen(
                         section = "A",
                         academicYear = "2026-27"
                     )
+                    repository.saveCurrentTeacherSnapshot()
                     onComplete()
                 }
             },

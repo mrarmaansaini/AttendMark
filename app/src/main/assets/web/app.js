@@ -1,6 +1,7 @@
 // AttendMark Web App Core Script (v2.0 - Teacher & Student Modes)
 
 const STORAGE_KEY = 'attendmark_web_db_v1';
+const TEACHERS_STORE_KEY = 'attendmark_teachers_v2';
 const STUDENT_PASS_KEY = 'attendmark_student_pass_v2';
 const SESSION_KEY = 'attendmark_session_v2';
 
@@ -27,6 +28,7 @@ function escapeHtml(str) {
 const defaultDb = {
   profile: {
     fullName: "",
+    email: "",
     phoneE164: "",
     schoolName: "",
     designation: "",
@@ -41,6 +43,41 @@ const defaultDb = {
   attendance: {},
   notices: []
 };
+
+function normalizeTeacherEmail(email) {
+  return String(email || "").trim().toLowerCase();
+}
+
+function getTeacherAccountKey(profile) {
+  const email = normalizeTeacherEmail(profile?.email);
+  if (email) return email;
+  const name = String(profile?.fullName || "").trim().toLowerCase();
+  return name ? `__legacy__${name}` : "";
+}
+
+function loadTeachersStore() {
+  try {
+    const raw = localStorage.getItem(TEACHERS_STORE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function saveTeachersStore(store) {
+  localStorage.setItem(TEACHERS_STORE_KEY, JSON.stringify(store || {}));
+}
+
+function syncActiveDbToTeachersStore(targetDb) {
+  const d = targetDb || db;
+  if (!d || !d.profile || !(d.profile.fullName || "").trim()) return;
+  const key = getTeacherAccountKey(d.profile);
+  if (!key) return;
+  const store = loadTeachersStore();
+  store[key] = JSON.parse(JSON.stringify(d));
+  saveTeachersStore(store);
+}
 
 function generateUniqueStudentCode(existingSet) {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -90,6 +127,7 @@ function ensureDbIntegrity(targetDb) {
 }
 
 let db = loadDatabase();
+syncActiveDbToTeachersStore(db);
 
 function loadDatabase() {
   const raw = localStorage.getItem(STORAGE_KEY);
@@ -114,8 +152,10 @@ function loadDatabase() {
 let autoPushTimeout = null;
 
 function saveDatabase(data) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(data || db));
-  
+  const payload = data || db;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+  syncActiveDbToTeachersStore(payload);
+
   // Trigger Direct Sync Auto Push
   const config = getStoredFirebaseConfig();
   if (config && config.projectId) {
@@ -268,6 +308,8 @@ function renderClassSelector() {
   const initial = (prof.fullName || "Teacher").charAt(0).toUpperCase();
   document.getElementById("header-avatar-initial").textContent = initial;
   document.getElementById("header-teacher-name").textContent = prof.fullName || "Teacher";
+  const emailEl = document.getElementById("header-teacher-email");
+  if (emailEl) emailEl.textContent = prof.email || "Set Email ID in Settings";
   document.getElementById("header-school-name").textContent = prof.schoolName || "AttendMark Academy";
 }
 
@@ -968,6 +1010,7 @@ function exportStudentPass(studentId) {
     exportedAt: Date.now(),
     teacher: {
       fullName: db.profile.fullName || "Class Teacher",
+      email: db.profile.email || "",
       schoolName: db.profile.schoolName || "AttendMark Academy",
       designation: db.profile.designation || "",
       phoneE164: db.profile.phoneE164 || ""
@@ -1229,6 +1272,8 @@ function deleteNotice(noticeId) {
 function renderProfile() {
   const p = db.profile;
   document.getElementById("prof-name").value = p.fullName || "";
+  const emailInput = document.getElementById("prof-email");
+  if (emailInput) emailInput.value = p.email || "";
   document.getElementById("prof-school").value = p.schoolName || "";
   document.getElementById("prof-designation").value = p.designation || "";
   document.getElementById("prof-phone").value = p.phoneE164 || "";
@@ -1267,14 +1312,37 @@ function clearTeacherPin() {
 }
 
 function saveProfileSettings() {
-  db.profile.fullName = document.getElementById("prof-name").value.trim();
+  const newName = document.getElementById("prof-name").value.trim();
+  const emailEl = document.getElementById("prof-email");
+  const newEmailRaw = emailEl ? emailEl.value.trim() : (db.profile.email || "");
+  const newEmail = normalizeTeacherEmail(newEmailRaw);
+
+  if (!newEmail || !newEmail.includes("@")) {
+    showToast("Please enter a valid Teacher Email ID (Unique ID)", "error");
+    return;
+  }
+
+  const oldKey = getTeacherAccountKey(db.profile);
+  const store = loadTeachersStore();
+  if (newEmail !== oldKey && store[newEmail]) {
+    showToast("That Email ID is already used by another teacher account on this device", "error");
+    return;
+  }
+
+  if (oldKey && oldKey !== newEmail && store[oldKey]) {
+    delete store[oldKey];
+    saveTeachersStore(store);
+  }
+
+  db.profile.fullName = newName || db.profile.fullName;
+  db.profile.email = newEmail;
   db.profile.schoolName = document.getElementById("prof-school").value.trim();
   db.profile.designation = document.getElementById("prof-designation").value.trim();
   db.profile.phoneE164 = document.getElementById("prof-phone").value.trim();
 
   saveDatabase();
   renderClassSelector();
-  showToast("Profile settings saved", "success");
+  showToast("Profile & Unique Email ID updated!", "success");
 }
 
 function exportJsonBackup() {
@@ -1314,14 +1382,19 @@ function importJsonBackup(event) {
 }
 
 function resetAllData() {
-  if (!confirm("Are you absolutely sure you want to delete your account? This will permanently wipe all classes, student rosters, exam marks, and attendance records on this device.")) return;
-  localStorage.clear();
+  if (!confirm("Are you absolutely sure you want to delete this teacher account? This will permanently wipe this teacher's classes, student rosters, exam marks, and attendance records on this device.")) return;
+  const currentKey = getTeacherAccountKey(db.profile);
+  const store = loadTeachersStore();
+  if (currentKey && store[currentKey]) {
+    delete store[currentKey];
+    saveTeachersStore(store);
+  }
   sessionStorage.clear();
   db = JSON.parse(JSON.stringify(defaultDb));
-  saveDatabase();
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
   renderClassSelector();
   logoutToPortal();
-  showToast("Account deleted and database purged completely.", "success");
+  showToast("Teacher account deleted completely.", "success");
 }
 
 function downloadCsv(content, filename) {
@@ -1830,50 +1903,53 @@ function getStoredStudentPass() {
   }
 }
 
+function getAllTeacherAccounts() {
+  syncActiveDbToTeachersStore(db);
+  const store = loadTeachersStore();
+  return Object.keys(store).map(key => ({
+    key,
+    data: store[key],
+    profile: store[key]?.profile || {}
+  })).filter(item => (item.profile.fullName || "").trim());
+}
+
 function showAuthPortal(mode = 'teacher') {
   document.getElementById("teacher-app-shell")?.classList.add("hidden");
   document.getElementById("student-app-shell")?.classList.add("hidden");
   document.getElementById("auth-portal-overlay")?.classList.remove("hidden");
 
-  // Configure teacher panel based on whether profile exists
-  const hasTeacher = Boolean((db.profile.fullName || "").trim());
-  const existingBox = document.getElementById("portal-teacher-existing");
-  const onboardBox = document.getElementById("portal-teacher-onboard");
-  const pinGroup = document.getElementById("portal-teacher-pin-group");
+  const accounts = getAllTeacherAccounts();
   const lockBadge = document.getElementById("portal-teacher-lock-badge");
+  const backBtn = document.getElementById("portal-back-to-signin-btn");
 
-  if (hasTeacher) {
-    existingBox?.classList.remove("hidden");
-    onboardBox?.classList.add("hidden");
-    document.getElementById("portal-teacher-initial").textContent = db.profile.fullName.charAt(0).toUpperCase();
-    document.getElementById("portal-teacher-name").textContent = db.profile.fullName;
-    document.getElementById("portal-teacher-school").textContent = db.profile.schoolName || "AttendMark Academy";
-    if (db.profile.teacherPin) {
-      pinGroup?.classList.remove("hidden");
-      lockBadge?.classList.remove("hidden");
-    } else {
-      pinGroup?.classList.add("hidden");
-      lockBadge?.classList.add("hidden");
-    }
+  if (accounts.length > 0) {
+    backBtn?.classList.remove("hidden");
+    showTeacherSignInPanel();
+    const anyPin = accounts.some(a => Boolean(a.profile.teacherPin));
+    if (anyPin) lockBadge?.classList.remove("hidden");
+    else lockBadge?.classList.add("hidden");
   } else {
-    existingBox?.classList.add("hidden");
-    onboardBox?.classList.remove("hidden");
+    backBtn?.classList.add("hidden");
     lockBadge?.classList.add("hidden");
+    showTeacherRegisterPanel();
   }
 
   // Clear errors & inputs
   const tErr = document.getElementById("portal-teacher-error");
+  const oErr = document.getElementById("portal-onboard-error");
   const sErr = document.getElementById("portal-student-error");
   if (tErr) { tErr.textContent = ""; tErr.classList.add("hidden"); }
+  if (oErr) { oErr.textContent = ""; oErr.classList.add("hidden"); }
   if (sErr) { sErr.textContent = ""; sErr.classList.add("hidden"); }
   const pinInput = document.getElementById("portal-teacher-pin-input");
   if (pinInput) pinInput.value = "";
 
+  const totalStudentsCount = accounts.reduce((acc, a) => acc + ((a.data?.students || []).length), 0) || db.students.length;
   const pass = getStoredStudentPass();
   const statusEl = document.getElementById("portal-student-data-status");
   if (statusEl) {
-    if (db.students.length > 0) {
-      statusEl.textContent = `${db.students.length} student record(s) available locally on this device.`;
+    if (totalStudentsCount > 0) {
+      statusEl.textContent = `${totalStudentsCount} student record(s) available locally on this device.`;
     } else if (pass && pass.student) {
       statusEl.textContent = `Loaded Student Pass for ${pass.student.name}. Enter your Unique No. above to unlock.`;
     } else {
@@ -1882,6 +1958,82 @@ function showAuthPortal(mode = 'teacher') {
   }
 
   selectPortalMode(mode);
+  safeCreateIcons();
+}
+
+function renderSavedTeacherChips() {
+  const wrap = document.getElementById("portal-teacher-accounts-wrap");
+  const listEl = document.getElementById("portal-teacher-accounts-list");
+  if (!wrap || !listEl) return;
+
+  const accounts = getAllTeacherAccounts();
+  if (accounts.length === 0) {
+    wrap.classList.add("hidden");
+    return;
+  }
+  wrap.classList.remove("hidden");
+  listEl.innerHTML = accounts.map(acc => {
+    const emailDisplay = acc.profile.email || "(No Email Set)";
+    const label = acc.profile.fullName || "Teacher";
+    const keySafe = escapeHtml(acc.key);
+    return `
+      <button type="button" onclick="selectSavedTeacher('${keySafe}')" class="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-left transition text-[11px]">
+        <span class="font-bold text-slate-800 block leading-tight">${escapeHtml(label)}</span>
+        <span class="text-[10px] text-indigo-600 font-medium">${escapeHtml(emailDisplay)}</span>
+      </button>
+    `;
+  }).join("");
+}
+
+function selectSavedTeacher(accountKey) {
+  const accounts = getAllTeacherAccounts();
+  const match = accounts.find(a => a.key === accountKey);
+  if (!match) return;
+  const emailInput = document.getElementById("portal-teacher-email-input");
+  if (emailInput) {
+    emailInput.value = match.profile.email || match.key;
+    onPortalTeacherEmailChange();
+  }
+}
+
+function onPortalTeacherEmailChange() {
+  const emailRaw = (document.getElementById("portal-teacher-email-input")?.value || "").trim().toLowerCase();
+  const pinGroup = document.getElementById("portal-teacher-pin-group");
+  const errEl = document.getElementById("portal-teacher-error");
+  if (errEl) errEl.classList.add("hidden");
+
+  const accounts = getAllTeacherAccounts();
+  const match = accounts.find(a => a.key === emailRaw || normalizeTeacherEmail(a.profile.email) === emailRaw);
+  if (match && match.profile.teacherPin) {
+    pinGroup?.classList.remove("hidden");
+  } else {
+    pinGroup?.classList.add("hidden");
+  }
+}
+
+function showTeacherSignInPanel() {
+  const existingBox = document.getElementById("portal-teacher-existing");
+  const onboardBox = document.getElementById("portal-teacher-onboard");
+  existingBox?.classList.remove("hidden");
+  onboardBox?.classList.add("hidden");
+  renderSavedTeacherChips();
+
+  const accounts = getAllTeacherAccounts();
+  const emailInput = document.getElementById("portal-teacher-email-input");
+  if (emailInput && !emailInput.value.trim() && accounts.length === 1) {
+    emailInput.value = accounts[0].profile.email || accounts[0].key;
+  }
+  onPortalTeacherEmailChange();
+  safeCreateIcons();
+}
+
+function showTeacherRegisterPanel() {
+  const existingBox = document.getElementById("portal-teacher-existing");
+  const onboardBox = document.getElementById("portal-teacher-onboard");
+  existingBox?.classList.add("hidden");
+  onboardBox?.classList.remove("hidden");
+  const errEl = document.getElementById("portal-onboard-error");
+  if (errEl) { errEl.textContent = ""; errEl.classList.add("hidden"); }
   safeCreateIcons();
 }
 
@@ -1909,9 +2061,21 @@ function selectPortalMode(mode) {
 function handleTeacherPortalLogin(e) {
   e.preventDefault();
   const errEl = document.getElementById("portal-teacher-error");
-  if (db.profile.teacherPin) {
+  const emailRaw = (document.getElementById("portal-teacher-email-input")?.value || "").trim().toLowerCase();
+  const accounts = getAllTeacherAccounts();
+  const match = accounts.find(a => a.key === emailRaw || normalizeTeacherEmail(a.profile.email) === emailRaw);
+
+  if (!match) {
+    if (errEl) {
+      errEl.textContent = "No teacher account found with that Email ID. Click '+ Register New Teacher' to create one.";
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+
+  if (match.profile.teacherPin) {
     const entered = (document.getElementById("portal-teacher-pin-input")?.value || "").trim();
-    if (entered !== db.profile.teacherPin) {
+    if (entered !== match.profile.teacherPin) {
       if (errEl) {
         errEl.textContent = "Incorrect Teacher Passcode / PIN. Please try again.";
         errEl.classList.remove("hidden");
@@ -1919,6 +2083,12 @@ function handleTeacherPortalLogin(e) {
       return;
     }
   }
+
+  // Activate the selected teacher's workspace
+  const { db: normalized } = ensureDbIntegrity(JSON.parse(JSON.stringify(match.data)));
+  db = normalized;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+
   if (errEl) errEl.classList.add("hidden");
   enterTeacherMode();
 }
@@ -1926,21 +2096,47 @@ function handleTeacherPortalLogin(e) {
 function handleOnboardLocal(e) {
   e.preventDefault();
   const name = document.getElementById("onboard-name").value.trim();
+  const emailInput = document.getElementById("onboard-email");
+  const email = normalizeTeacherEmail(emailInput ? emailInput.value : "");
   const school = document.getElementById("onboard-school").value.trim();
   const pin = (document.getElementById("onboard-pin")?.value || "").trim();
-  if (!name || !school) return;
+  const errEl = document.getElementById("portal-onboard-error");
 
-  db.profile.fullName = name;
-  db.profile.schoolName = school;
-  db.profile.teacherPin = pin;
+  if (!name || !school || !email || !email.includes("@")) {
+    if (errEl) {
+      errEl.textContent = "Please enter your Name, valid Unique Email ID, and School Name.";
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+
+  const accounts = getAllTeacherAccounts();
+  if (accounts.some(a => a.key === email || normalizeTeacherEmail(a.profile.email) === email)) {
+    if (errEl) {
+      errEl.textContent = "An account with this Email ID already exists. Use 'Sign In' instead.";
+      errEl.classList.remove("hidden");
+    }
+    return;
+  }
+
+  // Save current teacher workspace first if one exists, then create fresh workspace for new teacher
+  syncActiveDbToTeachersStore(db);
+  const freshDb = JSON.parse(JSON.stringify(defaultDb));
+  freshDb.profile.fullName = name;
+  freshDb.profile.email = email;
+  freshDb.profile.schoolName = school;
+  freshDb.profile.teacherPin = pin;
+  db = freshDb;
   saveDatabase();
 
-  showToast("Teacher profile set up successfully!", "success");
+  if (e.target && e.target.reset) e.target.reset();
+  if (errEl) errEl.classList.add("hidden");
+  showToast(`Welcome, ${name}! Teacher account created.`, "success");
   enterTeacherMode();
 }
 
 function enterTeacherMode() {
-  setSession({ role: 'teacher' });
+  setSession({ role: 'teacher', teacherEmail: getTeacherAccountKey(db.profile) });
   document.getElementById("auth-portal-overlay")?.classList.add("hidden");
   document.getElementById("student-app-shell")?.classList.add("hidden");
   document.getElementById("teacher-app-shell")?.classList.remove("hidden");
@@ -1953,10 +2149,22 @@ function verifyAndFindStudentByCode(rawCode) {
   const code = (rawCode || "").trim().toUpperCase();
   if (!code) return null;
 
-  // 1. Check local db.students
+  // 1. Check active local db.students
   const dbMatch = db.students.find(s => (s.uniqueCode || "").trim().toUpperCase() === code);
   if (dbMatch) {
     return { source: 'db', studentId: dbMatch.id, student: dbMatch };
+  }
+
+  // 2. Check all saved teacher workspaces on this device
+  const accounts = getAllTeacherAccounts();
+  for (const acc of accounts) {
+    const stu = (acc.data?.students || []).find(s => (s.uniqueCode || "").trim().toUpperCase() === code);
+    if (stu) {
+      const { db: normalized } = ensureDbIntegrity(JSON.parse(JSON.stringify(acc.data)));
+      db = normalized;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+      return { source: 'db', studentId: stu.id, student: stu };
+    }
   }
 
   // 2. Check imported scoped Student Pass
@@ -2448,6 +2656,8 @@ function renderStudentNotices() {
   if (!ctx) return;
 
   document.getElementById("stu-teacher-name").textContent = ctx.teacher.fullName || "Class Teacher";
+  const tEmailEl = document.getElementById("stu-teacher-email");
+  if (tEmailEl) tEmailEl.textContent = ctx.teacher.email || "-";
   document.getElementById("stu-teacher-school").textContent = ctx.teacher.schoolName || "AttendMark Academy";
   document.getElementById("stu-teacher-contact").textContent = [ctx.teacher.designation, ctx.teacher.phoneE164].filter(Boolean).join(" • ") || "-";
 

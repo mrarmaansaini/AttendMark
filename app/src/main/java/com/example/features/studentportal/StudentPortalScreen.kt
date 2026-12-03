@@ -674,6 +674,9 @@ fun StudentPortalScreen(
                             Text("Class Teacher & School Info", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                             Spacer(modifier = Modifier.height(6.dp))
                             Text("Teacher: ${state.teacher.fullName.ifBlank { "Class Teacher" }}", style = MaterialTheme.typography.bodySmall)
+                            if (state.teacher.email.isNotBlank()) {
+                                Text("Email ID: ${state.teacher.email}", style = MaterialTheme.typography.bodySmall)
+                            }
                             Text("School: ${state.teacher.schoolName.ifBlank { "AttendMark Academy" }}", style = MaterialTheme.typography.bodySmall)
                             if (state.teacher.designation.isNotBlank()) {
                                 Text("Department: ${state.teacher.designation}", style = MaterialTheme.typography.bodySmall)

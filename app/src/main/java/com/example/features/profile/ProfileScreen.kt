@@ -87,6 +87,7 @@ fun ProfileScreen(
     var isSyncing by remember { mutableStateOf(false) }
 
     var fullName by remember(profile) { mutableStateOf(profile.fullName) }
+    var email by remember(profile) { mutableStateOf(profile.email) }
     var phoneE164 by remember(profile) { mutableStateOf(profile.phoneE164) }
     var schoolName by remember(profile) { mutableStateOf(profile.schoolName) }
     var designation by remember(profile) { mutableStateOf(profile.designation) }
@@ -158,6 +159,13 @@ fun ProfileScreen(
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
+                    if (profile.email.isNotBlank()) {
+                        Text(
+                            text = profile.email,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     Text(
                         text = profile.phoneE164.ifEmpty { "No phone set" },
                         style = MaterialTheme.typography.bodyMedium,
@@ -213,6 +221,16 @@ fun ProfileScreen(
                 value = fullName,
                 onValueChange = { fullName = it },
                 label = { Text("Full Name") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = email,
+                onValueChange = { email = it },
+                label = { Text("Teacher Email ID (Unique ID - updatable anytime)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -299,9 +317,20 @@ fun ProfileScreen(
             Button(
                 onClick = {
                     scope.launch {
+                        val cleanEmail = email.trim().lowercase()
+                        if (!cleanEmail.contains("@")) {
+                            snackbarHostState.showSnackbar("Please enter a valid Email ID")
+                            return@launch
+                        }
+                        val emailOk = repository.updateTeacherEmail(profile.email, cleanEmail)
+                        if (!emailOk) {
+                            snackbarHostState.showSnackbar("That Email ID is already used by another teacher account")
+                            return@launch
+                        }
                         repository.saveProfile(
                             profile.copy(
                                 fullName = fullName.trim(),
+                                email = cleanEmail,
                                 phoneE164 = phoneE164.trim(),
                                 schoolName = schoolName.trim(),
                                 designation = designation.trim(),
@@ -310,7 +339,8 @@ fun ProfileScreen(
                                 appLockPin = if (appLockEnabled) appLockPin.trim() else ""
                             )
                         )
-                        snackbarHostState.showSnackbar("Profile updated successfully")
+                        repository.saveCurrentTeacherSnapshot()
+                        snackbarHostState.showSnackbar("Profile & Unique Email ID updated")
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -322,13 +352,18 @@ fun ProfileScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             OutlinedButton(
-                onClick = onSwitchMode,
+                onClick = {
+                    scope.launch {
+                        repository.saveCurrentTeacherSnapshot()
+                        onSwitchMode()
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Switch Mode (Teacher / Student)")
+                Text("Log Out / Switch Teacher or Mode")
             }
 
             Spacer(modifier = Modifier.height(28.dp))

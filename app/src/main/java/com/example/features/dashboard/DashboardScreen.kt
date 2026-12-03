@@ -148,6 +148,13 @@ fun DashboardScreen(
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold
                 )
+                if (!profile?.email.isNullOrBlank()) {
+                    Text(
+                        text = profile?.email ?: "",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 Text(
                     text = profile?.schoolName?.ifEmpty { "AttendMark Dashboard" } ?: "",
                     style = MaterialTheme.typography.bodyMedium,
@@ -160,7 +167,7 @@ fun DashboardScreen(
             ) {
                 Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Mode", fontSize = 12.sp)
+                Text("Log Out", fontSize = 12.sp)
             }
         }
 

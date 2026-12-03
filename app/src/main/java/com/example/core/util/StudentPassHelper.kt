@@ -128,6 +128,7 @@ object StudentPassHelper {
             put("exportedAt", System.currentTimeMillis())
             put("teacher", JSONObject().apply {
                 put("fullName", teacher.fullName.ifBlank { "Class Teacher" })
+                put("email", teacher.email)
                 put("schoolName", teacher.schoolName.ifBlank { "AttendMark Academy" })
                 put("designation", teacher.designation)
                 put("phoneE164", teacher.phoneE164)
@@ -173,6 +174,7 @@ object StudentPassHelper {
             val tObj = root.optJSONObject("teacher") ?: JSONObject()
             val teacher = TeacherProfile(
                 fullName = tObj.optString("fullName", "Class Teacher"),
+                email = tObj.optString("email", ""),
                 schoolName = tObj.optString("schoolName", "AttendMark Academy"),
                 designation = tObj.optString("designation", ""),
                 phoneE164 = tObj.optString("phoneE164", "")

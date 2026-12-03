@@ -13,7 +13,11 @@ import com.example.core.database.entity.SendQueueItemEntity
 import com.example.core.database.entity.StudentEntity
 import com.example.core.datastore.PreferencesManager
 import com.example.core.datastore.TeacherProfile
+import com.example.core.sync.SyncPayload
 import com.example.core.util.StudentPassHelper
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -397,5 +401,204 @@ class AttendMarkRepository(context: Context) {
     suspend fun wipeAllData() = withContext(Dispatchers.IO) {
         db.clearAllTables()
         preferencesManager.clearAllData()
+    }
+
+    // ---------------- Multi-Teacher Account Management (v2.0) ---------------- //
+
+    data class SavedTeacherSummary(
+        val key: String,
+        val fullName: String,
+        val email: String,
+        val schoolName: String,
+        val hasPin: Boolean,
+        val pin: String
+    )
+
+    private val syncPayloadAdapter by lazy {
+        Moshi.Builder().add(KotlinJsonAdapterFactory()).build().adapter(SyncPayload::class.java)
+    }
+
+    private fun normalizeTeacherKey(profile: TeacherProfile): String {
+        val cleanEmail = profile.email.trim().lowercase(Locale.US)
+        if (cleanEmail.isNotBlank()) return cleanEmail
+        val cleanName = profile.fullName.trim().lowercase(Locale.US)
+        return if (cleanName.isNotBlank()) "__legacy__$cleanName" else ""
+    }
+
+    suspend fun getSavedTeacherAccounts(): List<SavedTeacherSummary> = withContext(Dispatchers.IO) {
+        val raw = preferencesManager.teacherAccountsJsonFlow.first()
+        val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        val result = mutableListOf<SavedTeacherSummary>()
+
+        val keys = accountsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val entry = accountsObj.optJSONObject(k) ?: continue
+            val pObj = entry.optJSONObject("profile") ?: continue
+            val fullName = pObj.optString("fullName", "")
+            if (fullName.isBlank()) continue
+            val pin = pObj.optString("appLockPin", "")
+            val lockEnabled = pObj.optBoolean("appLockEnabled", false)
+            result.add(
+                SavedTeacherSummary(
+                    key = k,
+                    fullName = fullName,
+                    email = pObj.optString("email", ""),
+                    schoolName = pObj.optString("schoolName", ""),
+                    hasPin = lockEnabled && pin.isNotBlank(),
+                    pin = pin
+                )
+            )
+        }
+
+        // Also include currently active onboarded teacher if not yet snapshotted
+        val current = profileFlow.first()
+        val currentKey = normalizeTeacherKey(current)
+        if (current.isOnboarded && currentKey.isNotBlank() && result.none { it.key == currentKey }) {
+            result.add(
+                SavedTeacherSummary(
+                    key = currentKey,
+                    fullName = current.fullName,
+                    email = current.email,
+                    schoolName = current.schoolName,
+                    hasPin = current.appLockEnabled && current.appLockPin.isNotBlank(),
+                    pin = current.appLockPin
+                )
+            )
+        }
+        result
+    }
+
+    suspend fun saveCurrentTeacherSnapshot() = withContext(Dispatchers.IO) {
+        val profile = profileFlow.first()
+        if (!profile.isOnboarded) return@withContext
+        val key = normalizeTeacherKey(profile)
+        if (key.isBlank()) return@withContext
+
+        val activeClassId = activeClassIdFlow.first() ?: ""
+        val payload = syncManager.exportPayload()
+        val payloadJson = syncPayloadAdapter.toJson(payload)
+
+        val raw = preferencesManager.teacherAccountsJsonFlow.first()
+        val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+
+        val entry = JSONObject().apply {
+            put("profile", JSONObject().apply {
+                put("fullName", profile.fullName)
+                put("phoneE164", profile.phoneE164)
+                put("email", profile.email)
+                put("photoUri", profile.photoUri)
+                put("schoolName", profile.schoolName)
+                put("designation", profile.designation)
+                put("preferredWhatsAppApp", profile.preferredWhatsAppApp)
+                put("appLockEnabled", profile.appLockEnabled)
+                put("appLockPin", profile.appLockPin)
+                put("lowAttendanceThreshold", profile.lowAttendanceThreshold)
+            })
+            put("activeClassId", activeClassId)
+            put("payloadJson", payloadJson)
+        }
+        accountsObj.put(key, entry)
+        preferencesManager.saveTeacherAccountsJson(accountsObj.toString())
+    }
+
+    suspend fun updateTeacherEmail(oldEmail: String, newEmail: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanNew = newEmail.trim().lowercase(Locale.US)
+        if (!cleanNew.contains("@")) return@withContext false
+
+        val current = profileFlow.first()
+        val oldKey = if (oldEmail.isNotBlank()) oldEmail.trim().lowercase(Locale.US) else normalizeTeacherKey(current)
+
+        val raw = preferencesManager.teacherAccountsJsonFlow.first()
+        val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+
+        if (cleanNew != oldKey && accountsObj.has(cleanNew)) {
+            return@withContext false
+        }
+        if (oldKey.isNotBlank() && oldKey != cleanNew && accountsObj.has(oldKey)) {
+            val existing = accountsObj.optJSONObject(oldKey)
+            accountsObj.remove(oldKey)
+            if (existing != null) {
+                existing.optJSONObject("profile")?.put("email", cleanNew)
+                accountsObj.put(cleanNew, existing)
+            }
+            preferencesManager.saveTeacherAccountsJson(accountsObj.toString())
+        }
+        true
+    }
+
+    suspend fun switchToTeacherAccount(emailOrKey: String): Boolean = withContext(Dispatchers.IO) {
+        val targetKey = emailOrKey.trim().lowercase(Locale.US)
+        val current = profileFlow.first()
+        val currentKey = normalizeTeacherKey(current)
+        if (current.isOnboarded && currentKey == targetKey) {
+            return@withContext true
+        }
+
+        // Save outgoing teacher's data first
+        saveCurrentTeacherSnapshot()
+
+        val raw = preferencesManager.teacherAccountsJsonFlow.first()
+        val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        val entry = accountsObj.optJSONObject(targetKey) ?: return@withContext false
+        val pObj = entry.optJSONObject("profile") ?: return@withContext false
+
+        db.clearAllTables()
+        val restoredProfile = TeacherProfile(
+            fullName = pObj.optString("fullName", ""),
+            phoneE164 = pObj.optString("phoneE164", ""),
+            email = pObj.optString("email", ""),
+            photoUri = pObj.optString("photoUri", ""),
+            schoolName = pObj.optString("schoolName", ""),
+            designation = pObj.optString("designation", ""),
+            preferredWhatsAppApp = pObj.optString("preferredWhatsAppApp", "com.whatsapp"),
+            appLockEnabled = pObj.optBoolean("appLockEnabled", false),
+            appLockPin = pObj.optString("appLockPin", ""),
+            lowAttendanceThreshold = pObj.optInt("lowAttendanceThreshold", 75),
+            isOnboarded = true
+        )
+        preferencesManager.saveProfile(restoredProfile)
+        preferencesManager.setActiveClassId(entry.optString("activeClassId", ""))
+
+        val payloadJson = entry.optString("payloadJson", "")
+        if (payloadJson.isNotBlank()) {
+            val payload = syncPayloadAdapter.fromJson(payloadJson)
+            if (payload != null) {
+                syncManager.importPayload(payload)
+            }
+        }
+        true
+    }
+
+    suspend fun prepareNewTeacherRegistration() = withContext(Dispatchers.IO) {
+        saveCurrentTeacherSnapshot()
+        val preservedAccounts = preferencesManager.teacherAccountsJsonFlow.first()
+        db.clearAllTables()
+        preferencesManager.clearAllData()
+        preferencesManager.saveTeacherAccountsJson(preservedAccounts)
+    }
+
+    suspend fun findStudentAcrossTeachers(uniqueCode: String): StudentEntity? = withContext(Dispatchers.IO) {
+        val direct = findStudentByUniqueCode(uniqueCode)
+        if (direct != null) return@withContext direct
+
+        val cleanCode = uniqueCode.trim().uppercase(Locale.US)
+        val raw = preferencesManager.teacherAccountsJsonFlow.first()
+        val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        val keys = accountsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val entry = accountsObj.optJSONObject(k) ?: continue
+            val payloadJson = entry.optString("payloadJson", "")
+            if (payloadJson.isBlank()) continue
+            val payload = try { syncPayloadAdapter.fromJson(payloadJson) } catch (_: Exception) { null } ?: continue
+            val matched = payload.students.firstOrNull { it.uniqueCode.trim().uppercase(Locale.US) == cleanCode }
+            if (matched != null) {
+                if (switchToTeacherAccount(k)) {
+                    return@withContext findStudentByUniqueCode(cleanCode)
+                }
+            }
+        }
+        null
     }
 }

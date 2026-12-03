@@ -24,7 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
@@ -36,12 +39,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -71,6 +76,7 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RoleSelectionScreen(
     repository: AttendMarkRepository,
@@ -88,7 +94,9 @@ fun RoleSelectionScreen(
 
     var selectedMode by remember { mutableStateOf("teacher") } // "teacher" or "student"
 
-    // Teacher PIN state
+    // Teacher Email + PIN state
+    var savedTeachers by remember { mutableStateOf<List<AttendMarkRepository.SavedTeacherSummary>>(emptyList()) }
+    var teacherEmailInput by remember { mutableStateOf("") }
     var teacherPinInput by remember { mutableStateOf("") }
     var teacherError by remember { mutableStateOf("") }
 
@@ -105,6 +113,12 @@ fun RoleSelectionScreen(
 
     LaunchedEffect(Unit) {
         repository.ensureAllStudentsHaveUniqueCodes()
+        repository.saveCurrentTeacherSnapshot()
+        val accounts = repository.getSavedTeacherAccounts()
+        savedTeachers = accounts
+        if (teacherEmailInput.isBlank() && accounts.size == 1) {
+            teacherEmailInput = accounts.first().email.ifBlank { accounts.first().key }
+        }
     }
 
     val passJsonLauncher = rememberLauncherForActivityResult(
@@ -225,6 +239,11 @@ fun RoleSelectionScreen(
         Spacer(modifier = Modifier.height(20.dp))
 
         if (selectedMode == "teacher") {
+            val matchedTeacher = remember(savedTeachers, teacherEmailInput) {
+                val q = teacherEmailInput.trim().lowercase()
+                savedTeachers.firstOrNull { it.key == q || it.email.trim().lowercase() == q }
+            }
+
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
@@ -232,34 +251,55 @@ fun RoleSelectionScreen(
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
                 Column(modifier = Modifier.padding(20.dp)) {
-                    if (profile.isOnboarded) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(Icons.Default.Person, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = profile.fullName.ifBlank { "Teacher" },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = profile.schoolName.ifBlank { "AttendMark Academy" },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (savedTeachers.isNotEmpty()) {
+                        Text(
+                            text = "Saved Teacher Accounts",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            savedTeachers.forEach { acc ->
+                                val labelEmail = acc.email.ifBlank { acc.key }
+                                val isSel = teacherEmailInput.trim().lowercase() == labelEmail.lowercase()
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = {
+                                        teacherEmailInput = labelEmail
+                                        teacherPinInput = ""
+                                        teacherError = ""
+                                    },
+                                    label = {
+                                        Text(
+                                            text = "${acc.fullName} (${acc.email.ifBlank { "Set Email" }})",
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 )
                             }
                         }
 
-                        if (profile.appLockEnabled && profile.appLockPin.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(16.dp))
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        OutlinedTextField(
+                            value = teacherEmailInput,
+                            onValueChange = {
+                                teacherEmailInput = it
+                                teacherError = ""
+                            },
+                            label = { Text("Teacher Email ID (Unique ID) *") },
+                            placeholder = { Text("e.g. teacher@school.edu") },
+                            leadingIcon = { Icon(Icons.Default.Email, contentDescription = null) },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (matchedTeacher?.hasPin == true) {
+                            Spacer(modifier = Modifier.height(12.dp))
                             OutlinedTextField(
                                 value = teacherPinInput,
                                 onValueChange = {
@@ -288,14 +328,22 @@ fun RoleSelectionScreen(
                         Spacer(modifier = Modifier.height(16.dp))
                         Button(
                             onClick = {
-                                if (profile.appLockEnabled && profile.appLockPin.isNotBlank()) {
-                                    if (teacherPinInput.trim() == profile.appLockPin.trim()) {
+                                val target = matchedTeacher
+                                if (target == null) {
+                                    teacherError = "No teacher account found for that Email ID. Tap '+ Register New Teacher' below."
+                                    return@Button
+                                }
+                                if (target.hasPin && teacherPinInput.trim() != target.pin.trim()) {
+                                    teacherError = "Incorrect Teacher PIN. Please try again."
+                                    return@Button
+                                }
+                                scope.launch {
+                                    val switched = repository.switchToTeacherAccount(target.key)
+                                    if (switched) {
                                         onEnterTeacherMode()
                                     } else {
-                                        teacherError = "Incorrect Teacher PIN. Please try again."
+                                        teacherError = "Could not load teacher account."
                                     }
-                                } else {
-                                    onEnterTeacherMode()
                                 }
                             },
                             modifier = Modifier
@@ -303,7 +351,15 @@ fun RoleSelectionScreen(
                                 .height(50.dp),
                             shape = RoundedCornerShape(12.dp)
                         ) {
-                            Text("Enter Teacher Mode", fontWeight = FontWeight.Bold)
+                            Text("Sign In to Teacher Mode", fontWeight = FontWeight.Bold)
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        TextButton(
+                            onClick = onNeedsTeacherOnboarding,
+                            modifier = Modifier.align(Alignment.CenterHorizontally)
+                        ) {
+                            Text("+ Register New Teacher Account", fontWeight = FontWeight.Bold)
                         }
                     } else {
                         Text(
@@ -313,7 +369,7 @@ fun RoleSelectionScreen(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Create your local teacher profile to manage classes, generate student Unique Numbers, record marks, and publish notices.",
+                            text = "Create your local teacher profile with your unique Email ID to manage classes, generate student Unique Numbers, record marks, and publish notices.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -405,7 +461,7 @@ fun RoleSelectionScreen(
                                 return@Button
                             }
                             scope.launch {
-                                val dbMatch = repository.findStudentByUniqueCode(code)
+                                val dbMatch = repository.findStudentAcrossTeachers(code)
                                 if (dbMatch != null) {
                                     onEnterStudentMode(dbMatch.id, "db")
                                     return@launch
