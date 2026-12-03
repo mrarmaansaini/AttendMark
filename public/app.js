@@ -48,18 +48,37 @@ function normalizeTeacherEmail(email) {
   return String(email || "").trim().toLowerCase();
 }
 
+function isValidTeacherEmail(email) {
+  const clean = normalizeTeacherEmail(email);
+  return Boolean(clean && clean.includes("@"));
+}
+
 function getTeacherAccountKey(profile) {
   const email = normalizeTeacherEmail(profile?.email);
-  if (email) return email;
-  const name = String(profile?.fullName || "").trim().toLowerCase();
-  return name ? `__legacy__${name}` : "";
+  return isValidTeacherEmail(email) ? email : "";
 }
 
 function loadTeachersStore() {
   try {
     const raw = localStorage.getItem(TEACHERS_STORE_KEY);
     const parsed = raw ? JSON.parse(raw) : {};
-    return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const cleaned = {};
+    let changed = false;
+    Object.keys(parsed).forEach(k => {
+      const entry = parsed[k];
+      const entryEmail = normalizeTeacherEmail(entry?.profile?.email);
+      if (!k.startsWith("__legacy__") && isValidTeacherEmail(k) && isValidTeacherEmail(entryEmail)) {
+        cleaned[entryEmail] = entry;
+        if (k !== entryEmail) changed = true;
+      } else {
+        changed = true;
+      }
+    });
+    if (changed) {
+      localStorage.setItem(TEACHERS_STORE_KEY, JSON.stringify(cleaned));
+    }
+    return cleaned;
   } catch (e) {
     return {};
   }
@@ -77,6 +96,53 @@ function syncActiveDbToTeachersStore(targetDb) {
   const store = loadTeachersStore();
   store[key] = JSON.parse(JSON.stringify(d));
   saveTeachersStore(store);
+}
+
+function purgeAccountsWithoutEmail() {
+  // 1. Clean saved multi-teacher store (removes any legacy or no-email teacher workspaces & all their data)
+  loadTeachersStore();
+
+  // 2. Wipe active workspace if it holds data/profile without a valid Teacher Email ID
+  const hasAnyActiveData = Boolean(
+    (db?.profile?.fullName || "").trim() ||
+    (db?.profile?.schoolName || "").trim() ||
+    (db?.classes && db.classes.length > 0) ||
+    (db?.students && db.students.length > 0) ||
+    (db?.exams && db.exams.length > 0) ||
+    (db?.marks && db.marks.length > 0) ||
+    (db?.attendance && Object.keys(db.attendance).length > 0) ||
+    (db?.notices && db.notices.length > 0)
+  );
+  if (!isValidTeacherEmail(db?.profile?.email) && hasAnyActiveData) {
+    db = JSON.parse(JSON.stringify(defaultDb));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+  }
+
+  // 3. Remove any imported Student Pass tied to a no-email teacher account
+  try {
+    const rawPass = localStorage.getItem(STUDENT_PASS_KEY);
+    if (rawPass) {
+      const parsedPass = JSON.parse(rawPass);
+      if (!isValidTeacherEmail(parsedPass?.teacher?.email)) {
+        localStorage.removeItem(STUDENT_PASS_KEY);
+      }
+    }
+  } catch (e) {
+    localStorage.removeItem(STUDENT_PASS_KEY);
+  }
+
+  // 4. Clear stale session if it belonged to a no-email teacher
+  try {
+    const rawSess = sessionStorage.getItem(SESSION_KEY);
+    if (rawSess) {
+      const sess = JSON.parse(rawSess);
+      if (sess?.role === 'teacher' && !isValidTeacherEmail(sess.teacherEmail)) {
+        sessionStorage.removeItem(SESSION_KEY);
+      }
+    }
+  } catch (e) {
+    sessionStorage.removeItem(SESSION_KEY);
+  }
 }
 
 function generateUniqueStudentCode(existingSet) {
@@ -127,6 +193,7 @@ function ensureDbIntegrity(targetDb) {
 }
 
 let db = loadDatabase();
+purgeAccountsWithoutEmail();
 syncActiveDbToTeachersStore(db);
 
 function loadDatabase() {
@@ -309,7 +376,7 @@ function renderClassSelector() {
   document.getElementById("header-avatar-initial").textContent = initial;
   document.getElementById("header-teacher-name").textContent = prof.fullName || "Teacher";
   const emailEl = document.getElementById("header-teacher-email");
-  if (emailEl) emailEl.textContent = prof.email || "Set Email ID in Settings";
+  if (emailEl) emailEl.textContent = prof.email || "";
   document.getElementById("header-school-name").textContent = prof.schoolName || "AttendMark Academy";
 }
 
@@ -1365,7 +1432,20 @@ function importJsonBackup(event) {
     try {
       const imported = JSON.parse(e.target.result);
       if (imported.classes && imported.students) {
+        const currentProfile = JSON.parse(JSON.stringify(db.profile || {}));
         const { db: normalized } = ensureDbIntegrity(imported);
+        if (!isValidTeacherEmail(normalized.profile?.email)) {
+          if (isValidTeacherEmail(currentProfile.email)) {
+            normalized.profile = Object.assign({}, normalized.profile, {
+              fullName: normalized.profile.fullName || currentProfile.fullName,
+              email: currentProfile.email,
+              schoolName: normalized.profile.schoolName || currentProfile.schoolName
+            });
+          } else {
+            showToast("Backup rejected: Teacher Email ID is missing in this backup file.", "error");
+            return;
+          }
+        }
         db = normalized;
         saveDatabase();
         renderClassSelector();
@@ -1904,13 +1984,14 @@ function getStoredStudentPass() {
 }
 
 function getAllTeacherAccounts() {
+  purgeAccountsWithoutEmail();
   syncActiveDbToTeachersStore(db);
   const store = loadTeachersStore();
   return Object.keys(store).map(key => ({
     key,
     data: store[key],
     profile: store[key]?.profile || {}
-  })).filter(item => (item.profile.fullName || "").trim());
+  })).filter(item => (item.profile.fullName || "").trim() && isValidTeacherEmail(item.profile.email));
 }
 
 function showAuthPortal(mode = 'teacher') {
@@ -2221,6 +2302,10 @@ function importStudentPortalJson(event, stayInStudentMode = false) {
     try {
       const data = JSON.parse(e.target.result);
       if (data && data.type === "attendmark_student_pass_v2" && data.student) {
+        if (!isValidTeacherEmail(data.teacher?.email)) {
+          showToast("This Student Pass is from an older account without a Teacher Email ID. Ask your teacher to re-export.", "error");
+          return;
+        }
         localStorage.setItem(STUDENT_PASS_KEY, JSON.stringify(data));
         const statusEl = document.getElementById("portal-student-data-status");
         if (statusEl) statusEl.textContent = `Student Pass loaded for ${data.student.name}. Enter your Unique No. to verify.`;
@@ -2232,6 +2317,10 @@ function importStudentPortalJson(event, stayInStudentMode = false) {
           }
         }
       } else if (data && data.classes && data.students) {
+        if (!isValidTeacherEmail(data.profile?.email)) {
+          showToast("This backup belongs to an account without a Teacher Email ID and cannot be loaded.", "error");
+          return;
+        }
         const { db: normalized } = ensureDbIntegrity(data);
         db = normalized;
         saveDatabase();
@@ -2734,8 +2823,9 @@ window.addEventListener("DOMContentLoaded", () => {
       setTimeout(() => splash.remove(), 700);
     }
 
+    purgeAccountsWithoutEmail();
     const sess = getSession();
-    if (sess && sess.role === 'teacher' && (db.profile.fullName || "").trim()) {
+    if (sess && sess.role === 'teacher' && (db.profile.fullName || "").trim() && isValidTeacherEmail(db.profile.email)) {
       enterTeacherMode();
     } else if (sess && sess.role === 'student' && sess.studentId) {
       const ctx = getStudentPortalContext();

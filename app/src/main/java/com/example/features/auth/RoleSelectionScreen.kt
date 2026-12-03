@@ -112,12 +112,13 @@ fun RoleSelectionScreen(
     var isSyncing by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
+        repository.purgeAccountsWithoutEmail()
         repository.ensureAllStudentsHaveUniqueCodes()
         repository.saveCurrentTeacherSnapshot()
         val accounts = repository.getSavedTeacherAccounts()
         savedTeachers = accounts
         if (teacherEmailInput.isBlank() && accounts.size == 1) {
-            teacherEmailInput = accounts.first().email.ifBlank { accounts.first().key }
+            teacherEmailInput = accounts.first().email
         }
     }
 
@@ -130,9 +131,13 @@ fun RoleSelectionScreen(
                     val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
                     val parsedPass = StudentPassHelper.parseStudentPassJson(raw)
                     if (parsedPass != null) {
-                        repository.saveStudentPassJson(raw)
-                        studentStatus = "Student Pass loaded for ${parsedPass.student.name}. Enter your Unique No. above to enter."
-                        studentError = ""
+                        if (!parsedPass.teacher.email.trim().contains("@")) {
+                            studentError = "This Student Pass belongs to an older account without a Teacher Email ID."
+                        } else {
+                            repository.saveStudentPassJson(raw)
+                            studentStatus = "Student Pass loaded for ${parsedPass.student.name}. Enter your Unique No. above to enter."
+                            studentError = ""
+                        }
                     } else {
                         // Try SyncPayload / Full Backup JSON
                         val moshi = Moshi.Builder().add(KotlinJsonAdapterFactory()).build()

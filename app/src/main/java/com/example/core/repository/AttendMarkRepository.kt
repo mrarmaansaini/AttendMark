@@ -418,14 +418,80 @@ class AttendMarkRepository(context: Context) {
         Moshi.Builder().add(KotlinJsonAdapterFactory()).build().adapter(SyncPayload::class.java)
     }
 
+    private fun isValidTeacherEmail(email: String): Boolean =
+        email.trim().contains("@")
+
     private fun normalizeTeacherKey(profile: TeacherProfile): String {
         val cleanEmail = profile.email.trim().lowercase(Locale.US)
-        if (cleanEmail.isNotBlank()) return cleanEmail
-        val cleanName = profile.fullName.trim().lowercase(Locale.US)
-        return if (cleanName.isNotBlank()) "__legacy__$cleanName" else ""
+        return if (isValidTeacherEmail(cleanEmail)) cleanEmail else ""
+    }
+
+    suspend fun purgeAccountsWithoutEmail() = withContext(Dispatchers.IO) {
+        // 1. Clean multi-teacher store: remove any legacy or no-email teacher snapshots and their data
+        val raw = preferencesManager.teacherAccountsJsonFlow.first()
+        val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+        val cleanedObj = JSONObject()
+        var storeChanged = false
+
+        val keys = accountsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val entry = accountsObj.optJSONObject(k)
+            val pObj = entry?.optJSONObject("profile")
+            val entryEmail = pObj?.optString("email", "")?.trim()?.lowercase(Locale.US) ?: ""
+            if (!k.startsWith("__legacy__") && isValidTeacherEmail(k) && isValidTeacherEmail(entryEmail)) {
+                cleanedObj.put(entryEmail, entry)
+                if (k != entryEmail) storeChanged = true
+            } else {
+                storeChanged = true
+            }
+        }
+        val cleanedJson = cleanedObj.toString()
+        if (storeChanged) {
+            preferencesManager.saveTeacherAccountsJson(cleanedJson)
+        }
+
+        // 2. Clean active local DataStore + Room DB if it belongs to a legacy/no-email account or orphan no-email data
+        val current = profileFlow.first()
+        if (!isValidTeacherEmail(current.email)) {
+            val hasAnyActiveData = current.isOnboarded ||
+                current.fullName.isNotBlank() ||
+                current.schoolName.isNotBlank() ||
+                classDao.getAllClassesSync().isNotEmpty() ||
+                studentDao.getAllStudentsSync().isNotEmpty() ||
+                examDao.getAllExamsSync().isNotEmpty() ||
+                attendanceDao.getAllAttendanceSync().isNotEmpty() ||
+                noticeDao.getAllNoticesSync().isNotEmpty()
+
+            if (hasAnyActiveData) {
+                val passJson = preferencesManager.studentPassJsonFlow.first()
+                db.clearAllTables()
+                preferencesManager.clearAllData()
+                if (cleanedJson != "{}") {
+                    preferencesManager.saveTeacherAccountsJson(cleanedJson)
+                }
+                if (passJson.isNotBlank()) {
+                    val parsedPass = StudentPassHelper.parseStudentPassJson(passJson)
+                    if (parsedPass != null && isValidTeacherEmail(parsedPass.teacher.email)) {
+                        preferencesManager.saveStudentPassJson(passJson)
+                    }
+                }
+                return@withContext
+            }
+        }
+
+        // 3. Clean imported Student Pass if its teacher lacks a valid Email ID
+        val passJson = preferencesManager.studentPassJsonFlow.first()
+        if (passJson.isNotBlank()) {
+            val parsedPass = StudentPassHelper.parseStudentPassJson(passJson)
+            if (parsedPass == null || !isValidTeacherEmail(parsedPass.teacher.email)) {
+                preferencesManager.clearStudentPassJson()
+            }
+        }
     }
 
     suspend fun getSavedTeacherAccounts(): List<SavedTeacherSummary> = withContext(Dispatchers.IO) {
+        purgeAccountsWithoutEmail()
         val raw = preferencesManager.teacherAccountsJsonFlow.first()
         val accountsObj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
         val result = mutableListOf<SavedTeacherSummary>()
@@ -436,14 +502,15 @@ class AttendMarkRepository(context: Context) {
             val entry = accountsObj.optJSONObject(k) ?: continue
             val pObj = entry.optJSONObject("profile") ?: continue
             val fullName = pObj.optString("fullName", "")
-            if (fullName.isBlank()) continue
+            val email = pObj.optString("email", "")
+            if (fullName.isBlank() || !isValidTeacherEmail(email)) continue
             val pin = pObj.optString("appLockPin", "")
             val lockEnabled = pObj.optBoolean("appLockEnabled", false)
             result.add(
                 SavedTeacherSummary(
                     key = k,
                     fullName = fullName,
-                    email = pObj.optString("email", ""),
+                    email = email,
                     schoolName = pObj.optString("schoolName", ""),
                     hasPin = lockEnabled && pin.isNotBlank(),
                     pin = pin
