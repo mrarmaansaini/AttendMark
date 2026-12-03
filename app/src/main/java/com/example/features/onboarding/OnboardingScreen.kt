@@ -74,6 +74,7 @@ fun OnboardingScreen(
     var email by remember { mutableStateOf("") }
     var schoolName by remember { mutableStateOf("") }
     var designation by remember { mutableStateOf("") }
+    var teacherPin by remember { mutableStateOf("") }
     var preferredApp by remember { mutableStateOf(WhatsAppHelper.PKG_WHATSAPP) }
 
     // Auto-detect installed WhatsApp variants
@@ -268,6 +269,19 @@ fun OnboardingScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
+        Spacer(modifier = Modifier.height(16.dp))
+
+        OutlinedTextField(
+            value = teacherPin,
+            onValueChange = { teacherPin = it },
+            label = { Text("Teacher Passcode / PIN (Optional)") },
+            placeholder = { Text("4-6 digit PIN to lock Teacher Mode") },
+            leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+            modifier = Modifier.fillMaxWidth()
+        )
+
         Spacer(modifier = Modifier.height(20.dp))
 
         // WhatsApp Preference
@@ -336,6 +350,8 @@ fun OnboardingScreen(
                         schoolName = schoolName.trim(),
                         designation = designation.trim(),
                         preferredWhatsAppApp = preferredApp,
+                        appLockEnabled = teacherPin.trim().isNotEmpty(),
+                        appLockPin = teacherPin.trim(),
                         isOnboarded = true
                     )
                     repository.saveProfile(profile)

@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
@@ -69,7 +70,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun ProfileScreen(
     repository: AttendMarkRepository,
-    onDataWiped: () -> Unit
+    onDataWiped: () -> Unit,
+    onSwitchMode: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,6 +92,7 @@ fun ProfileScreen(
     var designation by remember(profile) { mutableStateOf(profile.designation) }
     var preferredApp by remember(profile) { mutableStateOf(profile.preferredWhatsAppApp) }
     var appLockEnabled by remember(profile) { mutableStateOf(profile.appLockEnabled) }
+    var appLockPin by remember(profile) { mutableStateOf(profile.appLockPin) }
 
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
 
@@ -264,6 +267,34 @@ fun ProfileScreen(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            // Teacher Passcode / PIN Lock
+            Text("Teacher Mode Passcode / PIN", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Require PIN to enter Teacher Mode",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = appLockEnabled,
+                    onCheckedChange = { appLockEnabled = it }
+                )
+            }
+            if (appLockEnabled) {
+                OutlinedTextField(
+                    value = appLockPin,
+                    onValueChange = { appLockPin = it },
+                    label = { Text("Teacher PIN (4-6 digits)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
             // Save Profile Button
             Button(
                 onClick = {
@@ -275,7 +306,8 @@ fun ProfileScreen(
                                 schoolName = schoolName.trim(),
                                 designation = designation.trim(),
                                 preferredWhatsAppApp = preferredApp,
-                                appLockEnabled = appLockEnabled
+                                appLockEnabled = appLockEnabled && appLockPin.trim().isNotEmpty(),
+                                appLockPin = if (appLockEnabled) appLockPin.trim() else ""
                             )
                         )
                         snackbarHostState.showSnackbar("Profile updated successfully")
@@ -285,6 +317,18 @@ fun ProfileScreen(
                 shape = RoundedCornerShape(10.dp)
             ) {
                 Text("Save Profile Changes")
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = onSwitchMode,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Switch Mode (Teacher / Student)")
             }
 
             Spacer(modifier = Modifier.height(28.dp))

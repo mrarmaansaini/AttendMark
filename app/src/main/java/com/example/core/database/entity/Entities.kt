@@ -29,7 +29,8 @@ data class ClassRoomEntity(
     ],
     indices = [
         Index(value = ["class_id"]),
-        Index(value = ["class_id", "roll_no"])
+        Index(value = ["class_id", "roll_no"]),
+        Index(value = ["unique_code"])
     ]
 )
 data class StudentEntity(
@@ -37,6 +38,7 @@ data class StudentEntity(
     @ColumnInfo(name = "class_id") val classId: String,
     val name: String,
     @ColumnInfo(name = "roll_no") val rollNo: String,
+    @ColumnInfo(name = "unique_code") val uniqueCode: String = "",
     @ColumnInfo(name = "photo_uri") val photoUri: String? = null,
     @ColumnInfo(name = "guardian_name") val guardianName: String = "",
     @ColumnInfo(name = "guardian_phone_e164") val guardianPhoneE164: String = "",
@@ -172,4 +174,19 @@ data class MessageTemplateEntity(
     val title: String,
     @ColumnInfo(name = "body_template") val bodyTemplate: String,
     @ColumnInfo(name = "is_default") val isDefault: Boolean = true
+)
+
+@Entity(
+    tableName = "notices",
+    indices = [Index(value = ["class_id"])]
+)
+data class NoticeEntity(
+    @PrimaryKey val id: String,
+    @ColumnInfo(name = "class_id") val classId: String,
+    val category: String, // NOTICE, HOMEWORK, EXAM
+    val title: String,
+    val message: String,
+    @ColumnInfo(name = "date_iso") val dateIso: String,
+    @ColumnInfo(name = "author_name") val authorName: String = "",
+    @ColumnInfo(name = "created_at") val createdAt: Long = System.currentTimeMillis()
 )

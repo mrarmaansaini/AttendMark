@@ -7,8 +7,10 @@ import com.example.core.database.entity.AttendanceRecordEntity
 import com.example.core.database.entity.ClassRoomEntity
 import com.example.core.database.entity.ExamEntity
 import com.example.core.database.entity.MarkEntryEntity
+import com.example.core.database.entity.NoticeEntity
 import com.example.core.database.entity.StudentEntity
 import com.example.core.datastore.PreferencesManager
+import com.example.core.util.StudentPassHelper
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +79,7 @@ class SyncManager(
                 classId = it.classId,
                 name = it.name,
                 rollNo = it.rollNo,
+                uniqueCode = it.uniqueCode,
                 guardianName = it.guardianName,
                 guardianPhoneE164 = it.guardianPhoneE164,
                 whatsappConsent = it.whatsappConsent,
@@ -123,14 +126,30 @@ class SyncManager(
             )
         }
 
+        val notices = db.noticeDao().getAllNoticesSync().map {
+            SyncNotice(
+                id = it.id,
+                classId = it.classId,
+                category = it.category,
+                title = it.title,
+                message = it.message,
+                date = it.dateIso,
+                dateIso = it.dateIso,
+                authorName = it.authorName,
+                createdAt = it.createdAt
+            )
+        }
+
         SyncPayload(
             syncCode = "firebase",
             timestamp = System.currentTimeMillis(),
+            appVersion = "2.0",
             classes = classes,
             students = students,
             attendance = attendance,
             exams = exams,
-            marks = marks
+            marks = marks,
+            notices = notices
         )
     }
 
@@ -151,12 +170,22 @@ class SyncManager(
         }
 
         if (payload.students.isNotEmpty()) {
+            val usedCodes = mutableSetOf<String>()
             val studentEntities = payload.students.map {
+                val cleanCode = it.uniqueCode.trim().uppercase()
+                val finalCode = if (cleanCode.isNotBlank() && usedCodes.add(cleanCode)) {
+                    cleanCode
+                } else {
+                    val gen = StudentPassHelper.generateUniqueCode(usedCodes)
+                    usedCodes.add(gen)
+                    gen
+                }
                 StudentEntity(
                     id = it.id,
                     classId = it.classId,
                     name = it.name,
                     rollNo = it.rollNo,
+                    uniqueCode = finalCode,
                     guardianName = it.guardianName,
                     guardianPhoneE164 = it.guardianPhoneE164,
                     whatsappConsent = it.whatsappConsent,
@@ -212,6 +241,22 @@ class SyncManager(
                 )
             }
             db.markDao().insertOrUpdateMarksBatch(markEntities)
+        }
+
+        if (payload.notices.isNotEmpty()) {
+            val noticeEntities = payload.notices.map {
+                NoticeEntity(
+                    id = it.id,
+                    classId = it.classId,
+                    category = it.category,
+                    title = it.title,
+                    message = it.message,
+                    dateIso = it.dateIso.ifBlank { it.date },
+                    authorName = it.authorName,
+                    createdAt = if (it.createdAt > 0L) it.createdAt else System.currentTimeMillis()
+                )
+            }
+            db.noticeDao().insertNotices(noticeEntities)
         }
     }
 

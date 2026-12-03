@@ -46,6 +46,23 @@ class PreferencesManager(private val context: Context) {
         val KEY_FIREBASE_API_KEY = stringPreferencesKey("firebase_api_key")
         val KEY_LAST_SYNC_TIME = stringPreferencesKey("last_sync_time")
         val KEY_LAST_SYNC_TIMESTAMP = longPreferencesKey("last_sync_timestamp")
+        val KEY_STUDENT_PASS_JSON = stringPreferencesKey("student_pass_json")
+    }
+
+    val studentPassJsonFlow: Flow<String> = context.dataStore.data.map { prefs ->
+        prefs[KEY_STUDENT_PASS_JSON] ?: ""
+    }
+
+    suspend fun saveStudentPassJson(json: String) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_STUDENT_PASS_JSON] = json
+        }
+    }
+
+    suspend fun clearStudentPassJson() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(KEY_STUDENT_PASS_JSON)
+        }
     }
 
     val firebaseProjectIdFlow: Flow<String> = context.dataStore.data.map { prefs ->

@@ -22,13 +22,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Badge
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,6 +52,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,17 +62,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.core.database.entity.ClassRoomEntity
 import com.example.core.database.entity.StudentEntity
+import com.example.core.datastore.TeacherProfile
 import com.example.core.model.CountryCodes
 import com.example.core.repository.AttendMarkRepository
 import com.example.core.util.CsvImporter
 import com.example.core.util.ExportHelper
 import com.example.core.util.PhoneValidator
+import com.example.core.util.WhatsAppHelper
 import com.example.features.classes.ClassSwitcherHeader
 import com.example.features.classes.CreateClassDialog
 import com.example.features.classes.ManageClassesDialog
@@ -83,8 +94,14 @@ fun StudentsScreen(
     onSelectClass: (ClassRoomEntity) -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val profile by repository.profileFlow.collectAsState(initial = TeacherProfile())
+
+    LaunchedEffect(Unit) {
+        repository.ensureAllStudentsHaveUniqueCodes()
+    }
 
     val students by (activeClass?.let { repository.getStudentsForClass(it.id) }
         ?: kotlinx.coroutines.flow.flowOf(emptyList()))
@@ -101,6 +118,7 @@ fun StudentsScreen(
         else students.filter {
             it.name.contains(searchQuery, ignoreCase = true) ||
             it.rollNo.contains(searchQuery, ignoreCase = true) ||
+            it.uniqueCode.contains(searchQuery, ignoreCase = true) ||
             it.guardianPhoneE164.contains(searchQuery)
         }
     }
@@ -281,7 +299,8 @@ fun StudentsScreen(
                         guardianName = student.guardianName,
                         guardianPhoneE164 = student.guardianPhoneE164,
                         whatsappConsent = student.whatsappConsent,
-                        notes = student.notes
+                        notes = student.notes,
+                        uniqueCode = student.uniqueCode
                     )
                     showAddDialog = false
                 }
@@ -377,6 +396,39 @@ fun StudentsScreen(
                     items(filteredStudents, key = { it.id }) { student ->
                         StudentCard(
                             student = student,
+                            onCopyCode = {
+                                clipboard.setText(AnnotatedString(student.uniqueCode))
+                                scope.launch { snackbarHostState.showSnackbar("Copied Unique No: ${student.uniqueCode}") }
+                            },
+                            onRegenerateCode = {
+                                scope.launch {
+                                    val newCode = repository.regenerateStudentUniqueCode(student)
+                                    snackbarHostState.showSnackbar("New Unique No: $newCode")
+                                }
+                            },
+                            onSharePass = {
+                                scope.launch {
+                                    val file = repository.exportStudentPassFile(context, student)
+                                    if (file != null) {
+                                        ExportHelper.shareFile(context, file, "application/json", "${student.name} Student Pass")
+                                    } else {
+                                        snackbarHostState.showSnackbar("Could not create Student Pass")
+                                    }
+                                }
+                            },
+                            onShareWhatsApp = {
+                                if (student.guardianPhoneE164.isBlank()) {
+                                    scope.launch { snackbarHostState.showSnackbar("Guardian phone missing") }
+                                } else {
+                                    val msg = "Hello ${student.guardianName.ifBlank { "Guardian" }},\n\nAttendMark v2.0 Student Portal access for ${student.name} (Roll: ${student.rollNo}):\nUnique Student No: ${student.uniqueCode}\n\nOpen AttendMark -> Student Mode and enter this Unique No. to view attendance, marks, report cards & notices.\n- ${profile.fullName.ifBlank { "Teacher" }}"
+                                    val intent = WhatsAppHelper.createChatIntent(context, student.guardianPhoneE164, msg, profile.preferredWhatsAppApp)
+                                    try {
+                                        context.startActivity(intent)
+                                    } catch (e: Exception) {
+                                        scope.launch { snackbarHostState.showSnackbar("WhatsApp not available") }
+                                    }
+                                }
+                            },
                             onDelete = {
                                 scope.launch {
                                     repository.deleteStudent(student)
@@ -412,6 +464,10 @@ fun StudentsScreen(
 @Composable
 fun StudentCard(
     student: StudentEntity,
+    onCopyCode: () -> Unit,
+    onRegenerateCode: () -> Unit,
+    onSharePass: () -> Unit,
+    onShareWhatsApp: () -> Unit,
     onDelete: () -> Unit
 ) {
     Card(
@@ -419,66 +475,113 @@ fun StudentCard(
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier.padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Roll No Badge
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = student.rollNo.ifEmpty { "#" },
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontSize = 14.sp
-                )
-            }
+                // Roll No Badge
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = student.rollNo.ifEmpty { "#" },
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        fontSize = 14.sp
+                    )
+                }
 
-            Spacer(modifier = Modifier.width(12.dp))
+                Spacer(modifier = Modifier.width(12.dp))
 
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = student.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                if (student.guardianPhoneE164.isNotBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.Phone,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = student.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (student.guardianPhoneE164.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Phone,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "${student.guardianName.ifEmpty { "Guardian" }}: ${student.guardianPhoneE164}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (student.whatsappConsent) {
                         Text(
-                            text = "${student.guardianName.ifEmpty { "Guardian" }}: ${student.guardianPhoneE164}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "• WhatsApp Consent: Active",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
                         )
                     }
                 }
-                if (student.whatsappConsent) {
-                    Text(
-                        text = "• WhatsApp Consent: Active",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.secondary
+
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "Delete student",
+                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
 
-            IconButton(onClick = onDelete) {
-                Icon(
-                    Icons.Default.Delete,
-                    contentDescription = "Delete student",
-                    tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
-                    modifier = Modifier.size(20.dp)
-                )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    color = Color(0xFFE0F2FE),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clickable(onClick = onCopyCode)
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "ID: ${student.uniqueCode.ifBlank { "PENDING" }}",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            color = Color(0xFF0369A1)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = "Copy ID",
+                            tint = Color(0xFF0369A1),
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onRegenerateCode, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Regenerate ID", modifier = Modifier.size(18.dp))
+                    }
+                    IconButton(onClick = onSharePass, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Badge, contentDescription = "Share Student Pass", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                    }
+                    IconButton(onClick = onShareWhatsApp, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.Default.Send, contentDescription = "Send ID via WhatsApp", modifier = Modifier.size(18.dp), tint = Color(0xFF16A34A))
+                    }
+                }
             }
         }
     }
@@ -492,6 +595,7 @@ fun AddStudentDialog(
 ) {
     var name by remember { mutableStateOf("") }
     var rollNo by remember { mutableStateOf("") }
+    var uniqueCode by remember { mutableStateOf("") }
     var guardianName by remember { mutableStateOf("") }
     var rawPhone by remember { mutableStateOf("") }
     var selectedCountry by remember { mutableStateOf(CountryCodes.default) }
@@ -532,6 +636,15 @@ fun AddStudentDialog(
                     value = rollNo,
                     onValueChange = { rollNo = it },
                     label = { Text("Roll Number *") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = uniqueCode,
+                    onValueChange = { uniqueCode = it.uppercase() },
+                    label = { Text("Unique Access No. (Optional)") },
+                    placeholder = { Text("Auto-generated if blank") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -588,6 +701,7 @@ fun AddStudentDialog(
                                 classId = classId,
                                 name = name.trim(),
                                 rollNo = rollNo.trim(),
+                                uniqueCode = uniqueCode.trim().uppercase(),
                                 guardianName = guardianName.trim(),
                                 guardianPhoneE164 = e164,
                                 whatsappConsent = whatsappConsent,

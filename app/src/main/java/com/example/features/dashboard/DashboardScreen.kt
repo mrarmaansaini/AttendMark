@@ -17,10 +17,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Assignment
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -64,7 +67,9 @@ fun DashboardScreen(
     onSelectClass: (ClassRoomEntity) -> Unit,
     onNavigateToAttendance: () -> Unit,
     onNavigateToMarks: () -> Unit,
-    onNavigateToStudents: () -> Unit
+    onNavigateToStudents: () -> Unit,
+    onNavigateToNotices: () -> Unit = {},
+    onSwitchMode: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val todayIso = remember {
@@ -148,6 +153,14 @@ fun DashboardScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            OutlinedButton(
+                onClick = onSwitchMode,
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Mode", fontSize = 12.sp)
             }
         }
 
@@ -260,6 +273,34 @@ fun DashboardScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Record Marks & Grades", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                     Text("Spreadsheet scoring & WhatsApp results", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Card(
+            onClick = onNavigateToNotices,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.secondaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Campaign, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                }
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Notices & Homework", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                    Text("Publish announcements visible in Student Mode", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

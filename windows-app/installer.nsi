@@ -35,7 +35,7 @@ Section "AttendMark Application" SecApp
   # Write uninstaller details to registry for Add/Remove Programs
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AttendMark" "DisplayName" "AttendMark"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AttendMark" "UninstallString" '"$INSTDIR\uninstall.exe"'
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AttendMark" "DisplayVersion" "1.0.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AttendMark" "DisplayVersion" "2.0.0"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\AttendMark" "Publisher" "AttendMark"
   
   # Create Uninstaller executable

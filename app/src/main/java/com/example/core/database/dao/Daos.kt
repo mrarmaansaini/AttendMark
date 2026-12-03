@@ -12,6 +12,7 @@ import com.example.core.database.entity.ExamEntity
 import com.example.core.database.entity.MarkEntryEntity
 import com.example.core.database.entity.MessageLogEntity
 import com.example.core.database.entity.MessageTemplateEntity
+import com.example.core.database.entity.NoticeEntity
 import com.example.core.database.entity.SendQueueItemEntity
 import com.example.core.database.entity.StudentEntity
 import kotlinx.coroutines.flow.Flow
@@ -50,6 +51,12 @@ interface StudentDao {
 
     @Query("SELECT * FROM students WHERE id = :id")
     suspend fun getStudentById(id: String): StudentEntity?
+
+    @Query("SELECT * FROM students WHERE UPPER(unique_code) = UPPER(:code) LIMIT 1")
+    suspend fun getStudentByUniqueCode(code: String): StudentEntity?
+
+    @Query("SELECT unique_code FROM students WHERE unique_code != ''")
+    suspend fun getAllUniqueCodes(): List<String>
 
     @Query("SELECT COUNT(*) FROM students WHERE class_id = :classId")
     fun getStudentCountFlow(classId: String): Flow<Int>
@@ -188,4 +195,25 @@ interface MessageTemplateDao {
 
     @Update
     suspend fun updateTemplate(template: MessageTemplateEntity)
+}
+
+@Dao
+interface NoticeDao {
+    @Query("SELECT * FROM notices WHERE class_id = :classId OR class_id = '' ORDER BY created_at DESC")
+    fun getNoticesForClass(classId: String): Flow<List<NoticeEntity>>
+
+    @Query("SELECT * FROM notices ORDER BY created_at DESC")
+    suspend fun getAllNoticesSync(): List<NoticeEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertNotice(notice: NoticeEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertNotices(notices: List<NoticeEntity>)
+
+    @Delete
+    suspend fun deleteNotice(notice: NoticeEntity)
+
+    @Query("DELETE FROM notices WHERE id = :id")
+    suspend fun deleteNoticeById(id: String)
 }

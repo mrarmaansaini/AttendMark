@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.core.database.dao.AttendanceDao
 import com.example.core.database.dao.ClassDao
@@ -11,6 +12,7 @@ import com.example.core.database.dao.ExamDao
 import com.example.core.database.dao.MarkDao
 import com.example.core.database.dao.MessageLogDao
 import com.example.core.database.dao.MessageTemplateDao
+import com.example.core.database.dao.NoticeDao
 import com.example.core.database.dao.SendQueueDao
 import com.example.core.database.dao.StudentDao
 import com.example.core.database.entity.AttendanceRecordEntity
@@ -19,6 +21,7 @@ import com.example.core.database.entity.ExamEntity
 import com.example.core.database.entity.MarkEntryEntity
 import com.example.core.database.entity.MessageLogEntity
 import com.example.core.database.entity.MessageTemplateEntity
+import com.example.core.database.entity.NoticeEntity
 import com.example.core.database.entity.SendQueueItemEntity
 import com.example.core.database.entity.StudentEntity
 import kotlinx.coroutines.CoroutineScope
@@ -34,9 +37,10 @@ import kotlinx.coroutines.launch
         MarkEntryEntity::class,
         SendQueueItemEntity::class,
         MessageLogEntity::class,
-        MessageTemplateEntity::class
+        MessageTemplateEntity::class,
+        NoticeEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class AttendMarkDatabase : RoomDatabase() {
@@ -48,10 +52,33 @@ abstract class AttendMarkDatabase : RoomDatabase() {
     abstract fun sendQueueDao(): SendQueueDao
     abstract fun messageLogDao(): MessageLogDao
     abstract fun messageTemplateDao(): MessageTemplateDao
+    abstract fun noticeDao(): NoticeDao
 
     companion object {
         @Volatile
         private var INSTANCE: AttendMarkDatabase? = null
+
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE students ADD COLUMN unique_code TEXT NOT NULL DEFAULT ''")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_students_unique_code ON students (unique_code)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS notices (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        class_id TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        date_iso TEXT NOT NULL,
+                        author_name TEXT NOT NULL,
+                        created_at INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_notices_class_id ON notices (class_id)")
+            }
+        }
 
         fun getDatabase(context: Context): AttendMarkDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -60,6 +87,7 @@ abstract class AttendMarkDatabase : RoomDatabase() {
                     AttendMarkDatabase::class.java,
                     "attendmark_database"
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration(false)
                     .addCallback(object : Callback() {
                         override fun onCreate(db: SupportSQLiteDatabase) {

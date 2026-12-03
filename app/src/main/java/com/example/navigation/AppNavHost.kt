@@ -43,12 +43,15 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.core.repository.AttendMarkRepository
 import com.example.features.attendance.AttendanceScreen
+import com.example.features.auth.RoleSelectionScreen
 import com.example.features.dashboard.DashboardScreen
 import com.example.features.marks.MarksScreen
+import com.example.features.notices.NoticesScreen
 import com.example.features.onboarding.OnboardingScreen
 import com.example.features.profile.ProfileScreen
 import com.example.features.reports.ReportsScreen
 import com.example.features.splash.SplashScreen
+import com.example.features.studentportal.StudentPortalScreen
 import com.example.features.students.StudentsScreen
 import com.example.features.whatsapp.SendQueueScreen
 import kotlinx.coroutines.launch
@@ -145,13 +148,27 @@ fun AppNavHost(
             composable(Screen.Splash.route) {
                 SplashScreen(
                     onNavigateNext = {
-                        val destination = if (profile?.isOnboarded == true) {
-                            Screen.Dashboard.route
-                        } else {
-                            Screen.Onboarding.route
-                        }
-                        navController.navigate(destination) {
+                        navController.navigate(Screen.RoleSelection.route) {
                             popUpTo(Screen.Splash.route) { inclusive = true }
+                        }
+                    }
+                )
+            }
+
+            composable(Screen.RoleSelection.route) {
+                RoleSelectionScreen(
+                    repository = repository,
+                    onEnterTeacherMode = {
+                        navController.navigate(Screen.Dashboard.route) {
+                            popUpTo(Screen.RoleSelection.route) { inclusive = true }
+                        }
+                    },
+                    onNeedsTeacherOnboarding = {
+                        navController.navigate(Screen.Onboarding.route)
+                    },
+                    onEnterStudentMode = { studentId, source ->
+                        navController.navigate(Screen.StudentPortal.createRoute(studentId, source)) {
+                            popUpTo(Screen.RoleSelection.route) { inclusive = true }
                         }
                     }
                 )
@@ -162,7 +179,7 @@ fun AppNavHost(
                     repository = repository,
                     onComplete = {
                         navController.navigate(Screen.Dashboard.route) {
-                            popUpTo(Screen.Onboarding.route) { inclusive = true }
+                            popUpTo(0) { inclusive = true }
                         }
                     }
                 )
@@ -178,7 +195,13 @@ fun AppNavHost(
                     },
                     onNavigateToAttendance = { navController.navigate(Screen.Attendance.route) },
                     onNavigateToMarks = { navController.navigate(Screen.Marks.route) },
-                    onNavigateToStudents = { navController.navigate(Screen.Students.route) }
+                    onNavigateToStudents = { navController.navigate(Screen.Students.route) },
+                    onNavigateToNotices = { navController.navigate(Screen.Notices.route) },
+                    onSwitchMode = {
+                        navController.navigate(Screen.RoleSelection.route) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
                 )
             }
 
@@ -232,11 +255,45 @@ fun AppNavHost(
                 )
             }
 
+            composable(Screen.Notices.route) {
+                NoticesScreen(
+                    repository = repository,
+                    activeClass = activeClass,
+                    onNavigateBack = { navController.popBackStack() }
+                )
+            }
+
             composable(Screen.Profile.route) {
                 ProfileScreen(
                     repository = repository,
                     onDataWiped = {
-                        navController.navigate(Screen.Onboarding.route) {
+                        navController.navigate(Screen.RoleSelection.route) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    },
+                    onSwitchMode = {
+                        navController.navigate(Screen.RoleSelection.route) {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                )
+            }
+
+            composable(
+                route = Screen.StudentPortal.route,
+                arguments = listOf(
+                    navArgument("studentId") { type = NavType.StringType },
+                    navArgument("source") { type = NavType.StringType }
+                )
+            ) { backStackEntry ->
+                val studentId = backStackEntry.arguments?.getString("studentId") ?: ""
+                val source = backStackEntry.arguments?.getString("source") ?: "db"
+                StudentPortalScreen(
+                    repository = repository,
+                    studentId = studentId,
+                    source = source,
+                    onSwitchMode = {
+                        navController.navigate(Screen.RoleSelection.route) {
                             popUpTo(0) { inclusive = true }
                         }
                     }

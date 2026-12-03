@@ -6,12 +6,13 @@ import com.squareup.moshi.JsonClass
 data class SyncPayload(
     val syncCode: String = "",
     val timestamp: Long = System.currentTimeMillis(),
-    val appVersion: String = "1.0",
+    val appVersion: String = "2.0",
     val classes: List<SyncClass> = emptyList(),
     val students: List<SyncStudent> = emptyList(),
     val attendance: List<SyncAttendance> = emptyList(),
     val exams: List<SyncExam> = emptyList(),
-    val marks: List<SyncMark> = emptyList()
+    val marks: List<SyncMark> = emptyList(),
+    val notices: List<SyncNotice> = emptyList()
 )
 
 @JsonClass(generateAdapter = true)
@@ -31,6 +32,7 @@ data class SyncStudent(
     val classId: String,
     val name: String,
     val rollNo: String,
+    val uniqueCode: String = "",
     val guardianName: String = "",
     val guardianPhoneE164: String = "",
     val whatsappConsent: Boolean = true,
@@ -71,4 +73,17 @@ data class SyncMark(
     val isExempt: Boolean = false,
     val remarks: String = "",
     val updatedAt: Long = 0L
+)
+
+@JsonClass(generateAdapter = true)
+data class SyncNotice(
+    val id: String,
+    val classId: String = "",
+    val category: String = "NOTICE",
+    val title: String,
+    val message: String,
+    val date: String = "",
+    val dateIso: String = "",
+    val authorName: String = "",
+    val createdAt: Long = 0L
 )

@@ -7,7 +7,7 @@ function createWindow() {
     height: 800,
     minWidth: 1024,
     minHeight: 768,
-    title: "AttendMark Desktop",
+    title: "AttendMark v2.0 Desktop",
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true

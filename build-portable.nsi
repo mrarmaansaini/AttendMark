@@ -1,7 +1,7 @@
 ; AttendMark Portable Executable NSIS Script
 !define APPNAME "AttendMark"
 !define DESCRIPTION "AttendMark - Teacher Attendance & Marks Register"
-!define VERSION "1.0.0"
+!define VERSION "2.0.0"
 
 Name "${APPNAME}"
 OutFile "AttendMark.exe"

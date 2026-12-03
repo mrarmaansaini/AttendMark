@@ -8,10 +8,12 @@ import com.example.core.database.entity.ExamEntity
 import com.example.core.database.entity.MarkEntryEntity
 import com.example.core.database.entity.MessageLogEntity
 import com.example.core.database.entity.MessageTemplateEntity
+import com.example.core.database.entity.NoticeEntity
 import com.example.core.database.entity.SendQueueItemEntity
 import com.example.core.database.entity.StudentEntity
 import com.example.core.datastore.PreferencesManager
 import com.example.core.datastore.TeacherProfile
+import com.example.core.util.StudentPassHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -36,6 +38,7 @@ class AttendMarkRepository(context: Context) {
     private val sendQueueDao = db.sendQueueDao()
     private val messageLogDao = db.messageLogDao()
     private val templateDao = db.messageTemplateDao()
+    private val noticeDao = db.noticeDao()
     val preferencesManager = PreferencesManager(context)
     val syncManager = com.example.core.sync.SyncManager(context, preferencesManager)
 
@@ -67,9 +70,12 @@ class AttendMarkRepository(context: Context) {
     // Profile & Preferences
     val profileFlow: Flow<TeacherProfile> = preferencesManager.profileFlow
     val activeClassIdFlow: Flow<String?> = preferencesManager.activeClassIdFlow
+    val studentPassJsonFlow: Flow<String> = preferencesManager.studentPassJsonFlow
 
     suspend fun saveProfile(profile: TeacherProfile) = preferencesManager.saveProfile(profile)
     suspend fun setActiveClassId(classId: String) = preferencesManager.setActiveClassId(classId)
+    suspend fun saveStudentPassJson(json: String) = preferencesManager.saveStudentPassJson(json)
+    suspend fun clearStudentPassJson() = preferencesManager.clearStudentPassJson()
 
     // Classes
     val activeClasses: Flow<List<ClassRoomEntity>> = classDao.getAllActiveClasses()
@@ -113,6 +119,37 @@ class AttendMarkRepository(context: Context) {
 
     // Students
     fun getStudentsForClass(classId: String): Flow<List<StudentEntity>> = studentDao.getStudentsByClass(classId)
+    suspend fun getStudentById(studentId: String): StudentEntity? = studentDao.getStudentById(studentId)
+    suspend fun findStudentByUniqueCode(code: String): StudentEntity? =
+        studentDao.getStudentByUniqueCode(code.trim().uppercase())
+
+    suspend fun getClassById(classId: String): ClassRoomEntity? = classDao.getClassById(classId)
+
+    suspend fun ensureAllStudentsHaveUniqueCodes() = withContext(Dispatchers.IO) {
+        val all = studentDao.getAllStudentsSync()
+        val used = all.mapNotNull { it.uniqueCode.trim().uppercase().takeIf { c -> c.isNotBlank() } }.toMutableSet()
+        val toUpdate = mutableListOf<StudentEntity>()
+        all.forEach { stu ->
+            val current = stu.uniqueCode.trim().uppercase()
+            if (current.isBlank()) {
+                val code = StudentPassHelper.generateUniqueCode(used)
+                used.add(code)
+                toUpdate.add(stu.copy(uniqueCode = code))
+            } else if (current != stu.uniqueCode) {
+                toUpdate.add(stu.copy(uniqueCode = current))
+            }
+        }
+        if (toUpdate.isNotEmpty()) {
+            studentDao.insertStudents(toUpdate)
+        }
+    }
+
+    suspend fun regenerateStudentUniqueCode(student: StudentEntity): String = withContext(Dispatchers.IO) {
+        val used = studentDao.getAllUniqueCodes().map { it.trim().uppercase() }.toMutableSet()
+        val newCode = StudentPassHelper.generateUniqueCode(used)
+        studentDao.updateStudent(student.copy(uniqueCode = newCode))
+        newCode
+    }
 
     suspend fun addStudent(
         classId: String,
@@ -122,13 +159,22 @@ class AttendMarkRepository(context: Context) {
         guardianPhoneE164: String,
         photoUri: String? = null,
         whatsappConsent: Boolean = true,
-        notes: String = ""
-    ) {
+        notes: String = "",
+        uniqueCode: String = ""
+    ): String {
+        val existingCodes = studentDao.getAllUniqueCodes().map { it.trim().uppercase() }.toSet()
+        val cleanCustom = uniqueCode.trim().uppercase()
+        val finalCode = if (cleanCustom.isNotBlank() && cleanCustom !in existingCodes) {
+            cleanCustom
+        } else {
+            StudentPassHelper.generateUniqueCode(existingCodes)
+        }
         val entity = StudentEntity(
             id = UUID.randomUUID().toString(),
             classId = classId,
             name = name,
             rollNo = rollNo,
+            uniqueCode = finalCode,
             guardianName = guardianName,
             guardianPhoneE164 = guardianPhoneE164,
             photoUri = photoUri,
@@ -137,10 +183,23 @@ class AttendMarkRepository(context: Context) {
         )
         studentDao.insertStudent(entity)
         triggerAutoSyncPush()
+        return finalCode
     }
 
     suspend fun addStudentsBatch(students: List<StudentEntity>) {
-        studentDao.insertStudents(students)
+        val used = studentDao.getAllUniqueCodes().map { it.trim().uppercase() }.toMutableSet()
+        val normalized = students.map { s ->
+            val clean = s.uniqueCode.trim().uppercase()
+            val code = if (clean.isNotBlank() && used.add(clean)) {
+                clean
+            } else {
+                val gen = StudentPassHelper.generateUniqueCode(used)
+                used.add(gen)
+                gen
+            }
+            s.copy(uniqueCode = code)
+        }
+        studentDao.insertStudents(normalized)
         triggerAutoSyncPush()
     }
     suspend fun updateStudent(student: StudentEntity) {
@@ -211,9 +270,68 @@ class AttendMarkRepository(context: Context) {
         triggerAutoSyncPush()
     }
 
+    fun getAttendanceForStudent(studentId: String): Flow<List<AttendanceRecordEntity>> =
+        attendanceDao.getAttendanceForStudent(studentId)
+
     fun getMarksForExam(examId: String): Flow<List<MarkEntryEntity>> = markDao.getMarksForExam(examId)
+    fun getMarksForStudent(studentId: String): Flow<List<MarkEntryEntity>> = markDao.getMarksForStudent(studentId)
     fun getAllMarksForClass(classId: String): Flow<List<MarkEntryEntity>> = markDao.getAllMarksForClass(classId)
     suspend fun getAllMarksForClassSync(classId: String): List<MarkEntryEntity> = markDao.getAllMarksForClassSync(classId)
+    suspend fun getStudentsForClassSync(classId: String): List<StudentEntity> =
+        studentDao.getAllStudentsSync().filter { it.classId == classId }
+
+    // Notices & Homework
+    fun getNoticesForClass(classId: String): Flow<List<NoticeEntity>> = noticeDao.getNoticesForClass(classId)
+
+    suspend fun createNotice(
+        classId: String,
+        category: String,
+        title: String,
+        message: String,
+        authorName: String
+    ) {
+        val dateIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val entity = NoticeEntity(
+            id = "ntc_${System.currentTimeMillis()}",
+            classId = classId,
+            category = category,
+            title = title,
+            message = message,
+            dateIso = dateIso,
+            authorName = authorName
+        )
+        noticeDao.insertNotice(entity)
+    }
+
+    suspend fun deleteNotice(notice: NoticeEntity) {
+        noticeDao.deleteNotice(notice)
+    }
+
+    suspend fun exportStudentPassFile(context: Context, student: StudentEntity): java.io.File? =
+        withContext(Dispatchers.IO) {
+            val classInfo = classDao.getClassById(student.classId) ?: return@withContext null
+            val profile = profileFlow.first()
+            val classStudents = studentDao.getAllStudentsSync().filter { it.classId == classInfo.id }
+            val classExams = examDao.getAllExamsSync().filter { it.classId == classInfo.id }
+            val classMarks = markDao.getAllMarksForClassSync(classInfo.id)
+            val studentAttendance = attendanceDao.getAllAttendanceSync().filter {
+                it.classId == classInfo.id && it.studentId == student.id
+            }
+            val classNotices = noticeDao.getAllNoticesSync().filter {
+                it.classId.isBlank() || it.classId == classInfo.id
+            }
+            StudentPassHelper.createStudentPassFile(
+                context = context,
+                teacher = profile,
+                classInfo = classInfo,
+                student = student,
+                classStudents = classStudents,
+                classExams = classExams,
+                classMarks = classMarks,
+                studentAttendance = studentAttendance,
+                classNotices = classNotices
+            )
+        }
 
     suspend fun recordMark(
         examId: String,

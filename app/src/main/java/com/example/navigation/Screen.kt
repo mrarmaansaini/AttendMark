@@ -11,13 +11,18 @@ import androidx.compose.ui.graphics.vector.ImageVector
 
 sealed class Screen(val route: String) {
     object Splash : Screen("splash")
+    object RoleSelection : Screen("role_selection")
     object Onboarding : Screen("onboarding")
     object Dashboard : Screen("dashboard")
     object Attendance : Screen("attendance")
     object Marks : Screen("marks")
     object Students : Screen("students")
+    object Notices : Screen("notices")
     object Reports : Screen("reports")
     object Profile : Screen("profile")
+    object StudentPortal : Screen("student_portal/{studentId}/{source}") {
+        fun createRoute(studentId: String, source: String = "db") = "student_portal/$studentId/$source"
+    }
     object SendQueue : Screen("send_queue/{batchId}") {
         fun createRoute(batchId: String) = "send_queue/$batchId"
     }
