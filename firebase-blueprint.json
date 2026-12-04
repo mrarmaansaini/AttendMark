@@ -1,0 +1,287 @@
+{
+  "entities": {
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Synchronized AttendMark v3.0 teacher classroom workspace shared across mobile, web, and desktop.",
+      "type": "object",
+      "properties": {
+        "workspaceCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_-]{6,32}$",
+          "description": "Unique shareable workspace sync code (e.g. AMW-7K92XP)."
+        },
+        "teacherEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Normalized teacher email address."
+        },
+        "emailHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of normalized teacher email."
+        },
+        "pinHash": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "SHA-256 hex digest of salted teacher PIN, or empty string if unset."
+        },
+        "pinAuthProof": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Caller-supplied proof matching existing pinHash for authenticated workspace mutations."
+        },
+        "hasPin": {
+          "type": "boolean",
+          "description": "Whether workspace writes require matching pinAuthProof."
+        },
+        "version": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Schema version identifier."
+        },
+        "profile": {
+          "type": "object",
+          "description": "Teacher display profile without raw PIN."
+        },
+        "activeClassId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Currently selected class ID."
+        },
+        "classes": {
+          "type": "array",
+          "description": "Classroom definitions (bounded to max 50)."
+        },
+        "students": {
+          "type": "array",
+          "description": "Student roster entries (bounded to max 500)."
+        },
+        "exams": {
+          "type": "array",
+          "description": "Exam definitions (bounded to max 200)."
+        },
+        "marks": {
+          "type": "array",
+          "description": "Recorded exam marks (bounded to max 2000)."
+        },
+        "attendance": {
+          "type": "object",
+          "description": "Daily attendance map keyed by date_classId."
+        },
+        "notices": {
+          "type": "array",
+          "description": "Published class notices and homework (bounded to max 200)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "workspaceCode",
+        "teacherEmail",
+        "emailHash",
+        "pinHash",
+        "hasPin",
+        "version",
+        "profile",
+        "activeClassId",
+        "classes",
+        "students",
+        "exams",
+        "marks",
+        "attendance",
+        "notices",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TeacherIndex": {
+      "title": "TeacherIndex",
+      "description": "Email-hash to Workspace Sync Code lookup entry enabling cross-device Email+PIN teacher sign-in without exposing PII.",
+      "type": "object",
+      "properties": {
+        "emailHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of normalized teacher email."
+        },
+        "workspaceCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_-]{6,32}$",
+          "description": "Linked workspace document ID."
+        },
+        "pinHash": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "SHA-256 hex digest of teacher PIN."
+        },
+        "pinAuthProof": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Caller-supplied proof matching existing pinHash for updates."
+        },
+        "hasPin": {
+          "type": "boolean",
+          "description": "Whether the account is PIN-protected."
+        },
+        "teacherName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Teacher display name."
+        },
+        "schoolName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "School or institute display name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "emailHash",
+        "workspaceCode",
+        "pinHash",
+        "hasPin",
+        "teacherName",
+        "schoolName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudentPass": {
+      "title": "StudentPass",
+      "description": "Read-optimized personal portal snapshot keyed by Unique Student Access Number (AM-XXXXXX).",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Payload identifier attendmark_student_pass_v2."
+        },
+        "workspaceCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_-]{6,32}$",
+          "description": "Parent teacher workspace ID."
+        },
+        "pinAuthProof": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Teacher PIN proof validated against parent workspace."
+        },
+        "uniqueCode": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^AM-[A-Z0-9]{4,16}$",
+          "description": "Student Unique Access Number."
+        },
+        "revoked": {
+          "type": "boolean",
+          "description": "Whether this student access number has been revoked or deleted."
+        },
+        "exportedAt": {
+          "type": "number",
+          "description": "Epoch milliseconds when snapshot was published."
+        },
+        "teacher": {
+          "type": "object",
+          "description": "Teacher and school details for student portal."
+        },
+        "classInfo": {
+          "type": "object",
+          "description": "Student class and section details."
+        },
+        "student": {
+          "type": "object",
+          "description": "Single student profile details."
+        },
+        "exams": {
+          "type": "array",
+          "description": "Class exams (bounded to max 200)."
+        },
+        "studentMarks": {
+          "type": "array",
+          "description": "Student exam marks and ranks (bounded to max 200)."
+        },
+        "overallRank": {
+          "type": "number",
+          "description": "Cumulative class rank."
+        },
+        "totalStudents": {
+          "type": "number",
+          "description": "Total students in the class."
+        },
+        "studentAttendance": {
+          "type": "object",
+          "description": "Student attendance map keyed by ISO date."
+        },
+        "notices": {
+          "type": "array",
+          "description": "Class notices and homework (bounded to max 200)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "type",
+        "workspaceCode",
+        "uniqueCode",
+        "revoked",
+        "exportedAt",
+        "teacher",
+        "classInfo",
+        "student",
+        "exams",
+        "studentMarks",
+        "overallRank",
+        "totalStudents",
+        "studentAttendance",
+        "notices",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}": {
+      "schema": {
+        "$ref": "#/entities/Workspace"
+      },
+      "description": "Authoritative teacher classroom workspace documents keyed by Workspace Sync Code."
+    },
+    "/teacherIndex/{emailHash}": {
+      "schema": {
+        "$ref": "#/entities/TeacherIndex"
+      },
+      "description": "SHA-256 email index resolving teacher sign-in to their Workspace Sync Code."
+    },
+    "/studentPasses/{uniqueCode}": {
+      "schema": {
+        "$ref": "#/entities/StudentPass"
+      },
+      "description": "Single-student portal snapshots keyed by Unique Student ID (AM-XXXXXX)."
+    }
+  }
+}

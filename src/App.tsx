@@ -1,0 +1,397 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { AuthPortal } from './components/AuthPortal';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PrintableReportModal } from './components/PrintableReportModal';
+import { SplashScreen } from './components/SplashScreen';
+import { ToastContainer } from './components/ToastContainer';
+import { StudentShell } from './components/student/StudentShell';
+import { TeacherShell } from './components/teacher/TeacherShell';
+import {
+  AppSession,
+  AttendMarkDb,
+  ReportCardData,
+  ToastItem,
+  ToastType
+} from './types/attendmark';
+import {
+  generateWorkspaceCode,
+  isValidTeacherEmail,
+  normalizeTeacherEmail
+} from './utils/attendmarkHelpers';
+import {
+  connectCloudWorkspace,
+  deleteCloudWorkspace,
+  fetchStudentPassFromCloud,
+  formatCloudErrorMessage,
+  registerCloudWorkspace
+} from './utils/cloudSync';
+import {
+  buildStudentPortalContext,
+  createEmptyDb,
+  ensureDbIntegrity,
+  getAllTeacherAccounts,
+  getSession,
+  getStoredStudentPass,
+  loadDatabase,
+  loadTeachersStore,
+  purgeAccountsWithoutEmail,
+  saveDatabaseLocal,
+  saveTeachersStore,
+  setSession
+} from './utils/storage';
+
+export function App() {
+  const [showSplash, setShowSplash] = useState(true);
+  const [splashFading, setSplashFading] = useState(false);
+
+  const [db, setDb] = useState<AttendMarkDb>(() => purgeAccountsWithoutEmail(loadDatabase()));
+  const [session, setSessionState] = useState<AppSession | null>(() => getSession());
+  const [authInitialMode, setAuthInitialMode] = useState<'teacher' | 'student'>('teacher');
+  const [passVersion, setPassVersion] = useState(0);
+
+  const [reportCard, setReportCard] = useState<ReportCardData | null>(null);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Splash animation timers
+  useEffect(() => {
+    const fadeTimer = setTimeout(() => setSplashFading(true), 1200);
+    const removeTimer = setTimeout(() => setShowSplash(false), 1900);
+    return () => {
+      clearTimeout(fadeTimer);
+      clearTimeout(removeTimer);
+    };
+  }, []);
+
+  // Persist db whenever it updates
+  useEffect(() => {
+    saveDatabaseLocal(db);
+  }, [db]);
+
+  // Persist session whenever it updates
+  useEffect(() => {
+    setSession(session);
+  }, [session]);
+
+  const showToast = useCallback((message: string, type: ToastType = 'info') => {
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev, { id, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3400);
+  }, []);
+
+  const savedAccounts = useMemo(() => getAllTeacherAccounts(db), [db]);
+
+  const handleTeacherSignIn = useCallback(
+    async ({
+      email,
+      pin,
+      workspaceCode
+    }: {
+      email: string;
+      pin: string;
+      workspaceCode?: string;
+    }): Promise<string | null> => {
+      const cleanEmail = normalizeTeacherEmail(email);
+      if (!isValidTeacherEmail(cleanEmail)) {
+        return 'Please enter a valid Teacher Email ID (e.g. teacher@school.edu).';
+      }
+
+      const matchedLocal = savedAccounts.find(
+        (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
+      );
+
+      // If Workspace Code explicitly given or not cached locally -> connect directly from Firestore
+      if (workspaceCode || !matchedLocal) {
+        try {
+          const remoteDb = await connectCloudWorkspace({
+            email: cleanEmail,
+            pin,
+            workspaceCode
+          });
+          setDb(remoteDb);
+          setSessionState({
+            role: 'teacher',
+            teacherEmail: cleanEmail,
+            workspaceCode: remoteDb.profile.workspaceCode
+          });
+          showToast(
+            `Connected workspace ${remoteDb.profile.workspaceCode} as ${remoteDb.profile.fullName}`,
+            'success'
+          );
+          return null;
+        } catch (err) {
+          if (!matchedLocal) {
+            return formatCloudErrorMessage(err);
+          }
+          // Fall through to local offline cache check if cloud unreachable
+        }
+      }
+
+      if (matchedLocal) {
+        const expectedPin = (matchedLocal.profile.teacherPin || '').trim();
+        if (expectedPin && pin.trim() !== expectedPin) {
+          return 'Incorrect Teacher PIN. Please try again.';
+        }
+        const integrityDb = ensureDbIntegrity(matchedLocal.data).db;
+        setDb(integrityDb);
+        setSessionState({
+          role: 'teacher',
+          teacherEmail: matchedLocal.key,
+          workspaceCode: integrityDb.profile.workspaceCode
+        });
+        showToast(`Signed in as ${integrityDb.profile.fullName || 'Teacher'}`, 'success');
+        return null;
+      }
+
+      return 'No teacher account found for that Email ID.';
+    },
+    [savedAccounts, showToast]
+  );
+
+  const handleTeacherRegister = useCallback(
+    async (data: {
+      name: string;
+      email: string;
+      school: string;
+      pin: string;
+    }): Promise<string | null> => {
+      const cleanName = data.name.trim();
+      const cleanEmail = normalizeTeacherEmail(data.email);
+      const cleanSchool = data.school.trim();
+      const cleanPin = data.pin.trim();
+
+      if (!cleanName || !cleanEmail || !cleanSchool) {
+        return 'Please enter your Name, Email ID, and School Name.';
+      }
+      if (!isValidTeacherEmail(cleanEmail)) {
+        return 'Please enter a valid Teacher Email ID (must contain @).';
+      }
+      if (cleanPin.length < 4) {
+        return 'Please choose a Teacher PIN of at least 4 characters to protect your cloud workspace.';
+      }
+      const existing = savedAccounts.find(
+        (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
+      );
+      if (existing) {
+        return 'An account with this Email ID already exists on this device. Please use Sign In instead.';
+      }
+
+      const freshDb = createEmptyDb();
+      freshDb.profile = {
+        ...freshDb.profile,
+        fullName: cleanName,
+        email: cleanEmail,
+        schoolName: cleanSchool,
+        teacherPin: cleanPin,
+        workspaceCode: generateWorkspaceCode()
+      };
+
+      try {
+        const { db: cloudDb, workspaceCode } = await registerCloudWorkspace(freshDb);
+        setDb(cloudDb);
+        setSessionState({ role: 'teacher', teacherEmail: cleanEmail, workspaceCode });
+        showToast(
+          `Workspace ${workspaceCode} created and synced! Welcome, ${cleanName}!`,
+          'success'
+        );
+        return null;
+      } catch (err) {
+        const msg = formatCloudErrorMessage(err);
+        if (msg.includes('already exists')) {
+          return msg;
+        }
+        // Offline-first fallback: allow registration locally and sync when online
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setDb(freshDb);
+          setSessionState({
+            role: 'teacher',
+            teacherEmail: cleanEmail,
+            workspaceCode: freshDb.profile.workspaceCode
+          });
+          showToast(
+            `Offline account created (${freshDb.profile.workspaceCode}). Will sync when online.`,
+            'warning'
+          );
+          return null;
+        }
+        return msg;
+      }
+    },
+    [savedAccounts, showToast]
+  );
+
+  const handleStudentLogin = useCallback(
+    async (code: string): Promise<string | null> => {
+      const cleanCode = code.trim().toUpperCase();
+      if (!cleanCode) {
+        return 'Please enter your Unique Student ID.';
+      }
+
+      // 1. Try live cloud lookup by Unique Student ID first (works on any device!)
+      try {
+        const cloudRes = await fetchStudentPassFromCloud(cleanCode);
+        if (cloudRes.status === 'revoked') {
+          return 'This Unique Student ID has been deactivated by your teacher.';
+        }
+        if (cloudRes.status === 'found') {
+          setPassVersion((v) => v + 1);
+          setSessionState({
+            role: 'student',
+            studentId: cloudRes.pass.student.id,
+            uniqueCode: cleanCode,
+            source: 'cloud'
+          });
+          showToast(`Welcome, ${cloudRes.pass.student.name}!`, 'success');
+          return null;
+        }
+      } catch {
+        // Offline or network error — fall back cleanly to local caches below
+      }
+
+      // 2. Check imported / cached Student Pass
+      const pass = getStoredStudentPass();
+      if (
+        pass &&
+        pass.student &&
+        (pass.student.uniqueCode || '').trim().toUpperCase() === cleanCode
+      ) {
+        setSessionState({
+          role: 'student',
+          studentId: pass.student.id,
+          uniqueCode: cleanCode,
+          source: 'pass'
+        });
+        showToast(`Welcome, ${pass.student.name}! (Offline Cache)`, 'success');
+        return null;
+      }
+
+      // 3. Check active db
+      const activeStudent = db.students.find(
+        (s) => (s.uniqueCode || '').trim().toUpperCase() === cleanCode
+      );
+      if (activeStudent) {
+        setSessionState({
+          role: 'student',
+          studentId: activeStudent.id,
+          uniqueCode: cleanCode,
+          source: 'db'
+        });
+        showToast(`Welcome, ${activeStudent.name}!`, 'success');
+        return null;
+      }
+
+      // 4. Check all saved teacher accounts on this device
+      for (const acc of savedAccounts) {
+        const found = (acc.data.students || []).find(
+          (s) => (s.uniqueCode || '').trim().toUpperCase() === cleanCode
+        );
+        if (found) {
+          setDb(ensureDbIntegrity(acc.data).db);
+          setSessionState({
+            role: 'student',
+            studentId: found.id,
+            uniqueCode: cleanCode,
+            source: 'db'
+          });
+          showToast(`Welcome, ${found.name}!`, 'success');
+          return null;
+        }
+      }
+
+      return 'No student account found for that Unique ID. Verify the ID with your teacher and try again.';
+    },
+    [db.students, savedAccounts, showToast]
+  );
+
+  const handleDbUpdatedFromImport = useCallback((nextDb: AttendMarkDb) => {
+    const clean = ensureDbIntegrity(nextDb).db;
+    setDb(clean);
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    const wasStudent = session?.role === 'student';
+    setSessionState(null);
+    setAuthInitialMode(wasStudent ? 'student' : 'teacher');
+    showToast('Logged out to portal switcher.', 'info');
+  }, [session?.role, showToast]);
+
+  const handleDeleteTeacherAccount = useCallback(() => {
+    const targetDb = db;
+    void deleteCloudWorkspace(targetDb);
+
+    const emailKey = normalizeTeacherEmail(targetDb.profile.email);
+    const store = loadTeachersStore();
+    if (emailKey && store[emailKey]) {
+      delete store[emailKey];
+      saveTeachersStore(store);
+    }
+    const empty = createEmptyDb();
+    setDb(empty);
+    setSessionState(null);
+    setAuthInitialMode('teacher');
+    showToast('Teacher account and cloud/local records deleted.', 'success');
+  }, [db, showToast]);
+
+  const studentContext = useMemo(() => {
+    void passVersion;
+    return buildStudentPortalContext(session, db);
+  }, [session, db, passVersion]);
+
+  const isTeacherActive =
+    session?.role === 'teacher' &&
+    Boolean((db.profile.fullName || '').trim()) &&
+    isValidTeacherEmail(db.profile.email);
+
+  const isStudentActive = session?.role === 'student' && Boolean(studentContext);
+
+  return (
+    <ErrorBoundary>
+      <div className="min-h-screen flex flex-col flex-1">
+        <ToastContainer toasts={toasts} />
+        {showSplash && <SplashScreen fadingOut={splashFading} />}
+
+        {!isTeacherActive && !isStudentActive && (
+          <AuthPortal
+            initialMode={authInitialMode}
+            db={db}
+            savedAccounts={savedAccounts}
+            onTeacherSignIn={handleTeacherSignIn}
+            onTeacherRegister={handleTeacherRegister}
+            onStudentLogin={handleStudentLogin}
+            onDbUpdatedFromImport={handleDbUpdatedFromImport}
+            showToast={showToast}
+          />
+        )}
+
+        {isTeacherActive && (
+          <TeacherShell
+            db={db}
+            onUpdateDb={(updater) => setDb((prev) => ensureDbIntegrity(updater(prev)).db)}
+            onDeleteAccount={handleDeleteTeacherAccount}
+            onLogout={handleLogout}
+            onOpenReportCard={setReportCard}
+            showToast={showToast}
+          />
+        )}
+
+        {isStudentActive && studentContext && (
+          <StudentShell
+            ctx={studentContext}
+            onUpdateDb={handleDbUpdatedFromImport}
+            onRefreshPass={() => setPassVersion((v) => v + 1)}
+            onLogout={handleLogout}
+            onOpenReportCard={setReportCard}
+            showToast={showToast}
+          />
+        )}
+
+        <PrintableReportModal report={reportCard} onClose={() => setReportCard(null)} />
+        <OfflineIndicator />
+      </div>
+    </ErrorBoundary>
+  );
+}
+
+export default App;

@@ -1,0 +1,315 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default deny all reads and writes
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------- Reusable Hardened Primitives ----------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidWorkspaceId(id) {
+      return id is string && id.size() >= 6 && id.size() <= 32 && id.matches('^[A-Z0-9_-]+$');
+    }
+
+    function isValidSha256(hash) {
+      return hash is string && hash.size() == 64 && hash.matches('^[a-f0-9]+$');
+    }
+
+    function isValidStudentCode(code) {
+      return code is string && code.size() >= 6 && code.size() <= 24 && code.matches('^AM-[A-Z0-9]+$');
+    }
+
+    function isValidOptionalPinHash(val) {
+      return val is string && (val.size() == 0 || (val.size() == 64 && val.matches('^[a-f0-9]+$')));
+    }
+
+    // ---------------- Validation Blueprints ----------------
+    function isValidTeacherProfileMap(profile) {
+      return profile is map
+        && profile.keys().hasAll(['fullName', 'email', 'schoolName'])
+        && profile.keys().hasOnly([
+          'fullName',
+          'email',
+          'phoneE164',
+          'schoolName',
+          'designation',
+          'preferredWhatsAppApp',
+          'lowAttendanceThreshold'
+        ])
+        && profile.fullName is string && profile.fullName.size() >= 1 && profile.fullName.size() <= 120
+        && profile.email is string && profile.email.size() >= 3 && profile.email.size() <= 160
+        && profile.schoolName is string && profile.schoolName.size() <= 160
+        && (!('phoneE164' in profile) || (profile.phoneE164 is string && profile.phoneE164.size() <= 32))
+        && (!('designation' in profile) || (profile.designation is string && profile.designation.size() <= 120))
+        && (!('preferredWhatsAppApp' in profile) || (profile.preferredWhatsAppApp is string && profile.preferredWhatsAppApp.size() <= 64))
+        && (!('lowAttendanceThreshold' in profile) || (profile.lowAttendanceThreshold is number && profile.lowAttendanceThreshold >= 0 && profile.lowAttendanceThreshold <= 100));
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+          'workspaceCode',
+          'teacherEmail',
+          'emailHash',
+          'pinHash',
+          'hasPin',
+          'version',
+          'profile',
+          'activeClassId',
+          'classes',
+          'students',
+          'exams',
+          'marks',
+          'attendance',
+          'notices',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'workspaceCode',
+          'teacherEmail',
+          'emailHash',
+          'pinHash',
+          'pinAuthProof',
+          'hasPin',
+          'version',
+          'profile',
+          'activeClassId',
+          'classes',
+          'students',
+          'exams',
+          'marks',
+          'attendance',
+          'notices',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidWorkspaceId(data.workspaceCode)
+        && data.teacherEmail is string && data.teacherEmail.size() >= 3 && data.teacherEmail.size() <= 160
+        && isValidSha256(data.emailHash)
+        && isValidOptionalPinHash(data.pinHash)
+        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
+        && data.hasPin is bool
+        && data.hasPin == (data.pinHash.size() > 0)
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 16
+        && isValidTeacherProfileMap(data.profile)
+        && data.activeClassId is string && data.activeClassId.size() <= 64
+        && data.classes is list && data.classes.size() <= 50 && (data.classes.size() == 0 || data.classes[0] is map)
+        && data.students is list && data.students.size() <= 500 && (data.students.size() == 0 || data.students[0] is map)
+        && data.exams is list && data.exams.size() <= 200 && (data.exams.size() == 0 || data.exams[0] is map)
+        && data.marks is list && data.marks.size() <= 2000 && (data.marks.size() == 0 || data.marks[0] is map)
+        && data.attendance is map
+        && data.notices is list && data.notices.size() <= 200 && (data.notices.size() == 0 || data.notices[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeacherIndex(data) {
+      return data.keys().hasAll([
+          'emailHash',
+          'workspaceCode',
+          'pinHash',
+          'hasPin',
+          'teacherName',
+          'schoolName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'emailHash',
+          'workspaceCode',
+          'pinHash',
+          'pinAuthProof',
+          'hasPin',
+          'teacherName',
+          'schoolName',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidSha256(data.emailHash)
+        && isValidWorkspaceId(data.workspaceCode)
+        && isValidOptionalPinHash(data.pinHash)
+        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
+        && data.hasPin is bool
+        && data.hasPin == (data.pinHash.size() > 0)
+        && data.teacherName is string && data.teacherName.size() >= 1 && data.teacherName.size() <= 120
+        && data.schoolName is string && data.schoolName.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentPass(data) {
+      return data.keys().hasAll([
+          'type',
+          'workspaceCode',
+          'uniqueCode',
+          'revoked',
+          'exportedAt',
+          'teacher',
+          'classInfo',
+          'student',
+          'exams',
+          'studentMarks',
+          'overallRank',
+          'totalStudents',
+          'studentAttendance',
+          'notices',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'type',
+          'workspaceCode',
+          'pinAuthProof',
+          'uniqueCode',
+          'revoked',
+          'exportedAt',
+          'teacher',
+          'classInfo',
+          'student',
+          'exams',
+          'studentMarks',
+          'overallRank',
+          'totalStudents',
+          'studentAttendance',
+          'notices',
+          'updatedAt'
+        ])
+        && data.type == 'attendmark_student_pass_v2'
+        && isValidWorkspaceId(data.workspaceCode)
+        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
+        && isValidStudentCode(data.uniqueCode)
+        && data.revoked is bool
+        && data.exportedAt is number
+        && data.teacher is map
+        && data.classInfo is map
+        && data.student is map
+        && data.exams is list && data.exams.size() <= 200 && (data.exams.size() == 0 || data.exams[0] is map)
+        && data.studentMarks is list && data.studentMarks.size() <= 200 && (data.studentMarks.size() == 0 || data.studentMarks[0] is map)
+        && data.overallRank is number && data.overallRank >= 1
+        && data.totalStudents is number && data.totalStudents >= 1
+        && data.studentAttendance is map
+        && data.notices is list && data.notices.size() <= 200 && (data.notices.size() == 0 || data.notices[0] is map)
+        && data.updatedAt is timestamp;
+    }
+
+    function canMutateStudentPassForWorkspace(data) {
+      let wsAfter = getAfter(/databases/$(database)/documents/workspaces/$(data.workspaceCode)).data;
+      return !wsAfter.hasPin || ('pinAuthProof' in data && data.pinAuthProof == wsAfter.pinHash);
+    }
+
+    // ---------------- Collection Rules ----------------
+    match /workspaces/{workspaceId} {
+      allow list: if false;
+      allow get: if isValidWorkspaceId(workspaceId);
+
+      allow create: if isValidWorkspaceId(workspaceId)
+        && isValidWorkspace(incoming())
+        && incoming().workspaceCode == workspaceId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidWorkspaceId(workspaceId)
+        && isValidWorkspace(incoming())
+        && incoming().workspaceCode == existing().workspaceCode
+        && incoming().emailHash == existing().emailHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!existing().hasPin || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'teacherEmail',
+          'pinHash',
+          'pinAuthProof',
+          'hasPin',
+          'version',
+          'profile',
+          'activeClassId',
+          'classes',
+          'students',
+          'exams',
+          'marks',
+          'attendance',
+          'notices',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidWorkspaceId(workspaceId) && !existing().hasPin;
+    }
+
+    match /teacherIndex/{emailHash} {
+      allow list: if false;
+      allow get: if isValidSha256(emailHash);
+
+      allow create: if isValidSha256(emailHash)
+        && isValidTeacherIndex(incoming())
+        && incoming().emailHash == emailHash
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode));
+
+      allow update: if isValidSha256(emailHash)
+        && isValidTeacherIndex(incoming())
+        && incoming().emailHash == existing().emailHash
+        && incoming().workspaceCode == existing().workspaceCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!existing().hasPin || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'pinHash',
+          'pinAuthProof',
+          'hasPin',
+          'teacherName',
+          'schoolName',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidSha256(emailHash) && !existing().hasPin;
+    }
+
+    match /studentPasses/{uniqueCode} {
+      allow list: if false;
+      allow get: if isValidStudentCode(uniqueCode);
+
+      allow create: if isValidStudentCode(uniqueCode)
+        && isValidStudentPass(incoming())
+        && incoming().uniqueCode == uniqueCode
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode))
+        && canMutateStudentPassForWorkspace(incoming());
+
+      allow update: if isValidStudentCode(uniqueCode)
+        && isValidStudentPass(incoming())
+        && incoming().uniqueCode == existing().uniqueCode
+        && incoming().workspaceCode == existing().workspaceCode
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode))
+        && canMutateStudentPassForWorkspace(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'pinAuthProof',
+          'revoked',
+          'exportedAt',
+          'teacher',
+          'classInfo',
+          'student',
+          'exams',
+          'studentMarks',
+          'overallRank',
+          'totalStudents',
+          'studentAttendance',
+          'notices',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidStudentCode(uniqueCode)
+        && (!exists(/databases/$(database)/documents/workspaces/$(existing().workspaceCode))
+          || !get(/databases/$(database)/documents/workspaces/$(existing().workspaceCode)).data.hasPin);
+    }
+  }
+}
