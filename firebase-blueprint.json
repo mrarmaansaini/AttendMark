@@ -239,6 +239,10 @@
           "type": "array",
           "description": "Class notices and homework (bounded to max 200)."
         },
+        "activeMeeting": {
+          "type": "object",
+          "description": "Optional summary of a currently live class meeting for one-tap Student Mode entry."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -262,6 +266,216 @@
         "notices",
         "updatedAt"
       ]
+    },
+    "Meeting": {
+      "title": "Meeting",
+      "description": "Live classroom meeting room metadata and host moderation state.",
+      "type": "object",
+      "properties": {
+        "meetingId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]{6,64}$"
+        },
+        "workspaceCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_-]{6,32}$"
+        },
+        "pinAuthProof": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "classId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "className": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "hostName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "hostIdentity": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["live", "ended"]
+        },
+        "startedAt": {
+          "type": "number"
+        },
+        "endedAt": {
+          "type": "number"
+        },
+        "minAttendancePct": {
+          "type": "number"
+        },
+        "waitingRoomEnabled": {
+          "type": "boolean"
+        },
+        "lectureMode": {
+          "type": "boolean"
+        },
+        "locked": {
+          "type": "boolean"
+        },
+        "allowWhiteboardDraw": {
+          "type": "boolean"
+        },
+        "muteAllCounter": {
+          "type": "number"
+        },
+        "kickedCodes": {
+          "type": "array"
+        },
+        "activeStageMode": {
+          "type": "string",
+          "enum": ["grid", "whiteboard"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "meetingId",
+        "workspaceCode",
+        "classId",
+        "className",
+        "title",
+        "hostName",
+        "hostIdentity",
+        "status",
+        "startedAt",
+        "endedAt",
+        "minAttendancePct",
+        "waitingRoomEnabled",
+        "lectureMode",
+        "locked",
+        "allowWhiteboardDraw",
+        "muteAllCounter",
+        "kickedCodes",
+        "activeStageMode",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MeetingParticipant": {
+      "title": "MeetingParticipant",
+      "description": "Live meeting participant presence, lobby gate status, and accumulated attendance time.",
+      "type": "object",
+      "properties": {
+        "participantId": { "type": "string", "maxLength": 64 },
+        "name": { "type": "string", "maxLength": 120 },
+        "rollNo": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["teacher", "student"] },
+        "lobbyStatus": { "type": "string", "enum": ["waiting", "admitted", "denied", "kicked"] },
+        "micMuted": { "type": "boolean" },
+        "camOff": { "type": "boolean" },
+        "handRaisedAt": { "type": "number" },
+        "joinedAt": { "type": "number" },
+        "lastHeartbeatAt": { "type": "number" },
+        "accumulatedSeconds": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "participantId",
+        "name",
+        "rollNo",
+        "role",
+        "lobbyStatus",
+        "micMuted",
+        "camOff",
+        "handRaisedAt",
+        "joinedAt",
+        "lastHeartbeatAt",
+        "accumulatedSeconds",
+        "updatedAt"
+      ]
+    },
+    "MeetingChatMessage": {
+      "title": "MeetingChatMessage",
+      "description": "Live classroom chat message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "senderId": { "type": "string", "maxLength": 64 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "senderRole": { "type": "string", "enum": ["teacher", "student"] },
+        "text": { "type": "string", "maxLength": 1000 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "senderId", "senderName", "senderRole", "text", "createdAtMs", "createdAt"]
+    },
+    "MeetingPoll": {
+      "title": "MeetingPoll",
+      "description": "Live classroom multiple-choice poll.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "question": { "type": "string", "maxLength": 240 },
+        "options": { "type": "array" },
+        "votedBy": { "type": "object" },
+        "isOpen": { "type": "boolean" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "question", "options", "votedBy", "isOpen", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "MeetingQuestion": {
+      "title": "MeetingQuestion",
+      "description": "Student Q&A submission.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64 },
+        "authorId": { "type": "string", "maxLength": 64 },
+        "authorName": { "type": "string", "maxLength": 120 },
+        "text": { "type": "string", "maxLength": 600 },
+        "answered": { "type": "boolean" },
+        "pinned": { "type": "boolean" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "authorId", "authorName", "text", "answered", "pinned", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "MeetingWhiteboard": {
+      "title": "MeetingWhiteboard",
+      "description": "Synced Konva vector whiteboard strokes.",
+      "type": "object",
+      "properties": {
+        "strokes": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["strokes", "updatedAt"]
+    },
+    "MeetingSignal": {
+      "title": "MeetingSignal",
+      "description": "WebRTC SDP/ICE signaling packet for built-in fallback transport.",
+      "type": "object",
+      "properties": {
+        "fromId": { "type": "string", "maxLength": 64 },
+        "toId": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["offer", "answer", "ice"] },
+        "payload": { "type": "string", "maxLength": 25000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromId", "toId", "type", "payload", "createdAt"]
     }
   },
   "firestore": {
@@ -282,6 +496,34 @@
         "$ref": "#/entities/StudentPass"
       },
       "description": "Single-student portal snapshots keyed by Unique Student ID (AM-XXXXXX)."
+    },
+    "/meetings/{meetingId}": {
+      "schema": { "$ref": "#/entities/Meeting" },
+      "description": "Live classroom meeting rooms."
+    },
+    "/meetings/{meetingId}/participants/{participantId}": {
+      "schema": { "$ref": "#/entities/MeetingParticipant" },
+      "description": "Participant lobby state, presence, and 75% attendance duration tracking."
+    },
+    "/meetings/{meetingId}/chat/{messageId}": {
+      "schema": { "$ref": "#/entities/MeetingChatMessage" },
+      "description": "Live classroom chat feed."
+    },
+    "/meetings/{meetingId}/polls/{pollId}": {
+      "schema": { "$ref": "#/entities/MeetingPoll" },
+      "description": "Live classroom polls and vote ledgers."
+    },
+    "/meetings/{meetingId}/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/MeetingQuestion" },
+      "description": "Student Q&A feed."
+    },
+    "/meetings/{meetingId}/whiteboard/{boardId}": {
+      "schema": { "$ref": "#/entities/MeetingWhiteboard" },
+      "description": "Collaborative Konva whiteboard strokes."
+    },
+    "/meetings/{meetingId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/MeetingSignal" },
+      "description": "WebRTC peer signaling packets for built-in fallback transport."
     }
   }
 }

@@ -14,13 +14,15 @@ import {
   RefreshCw,
   Trash2,
   UserCog,
-  Users
+  Users,
+  Video
 } from 'lucide-react';
 import {
   AttendanceStatus,
   AttendMarkDb,
   Exam,
   ExamType,
+  LiveMeetingDoc,
   Notice,
   NoticeCategory,
   ReportCardData,
@@ -36,6 +38,8 @@ import {
   generateUniqueStudentCode,
   getGrade,
   getTodayIsoDate,
+  hashTeacherPin,
+  normalizeTeacherEmail,
   ParsedCsvStudent
 } from '../../utils/attendmarkHelpers';
 import {
@@ -44,10 +48,13 @@ import {
   pushWorkspaceToCloud,
   subscribeWorkspace
 } from '../../utils/cloudSync';
+import { endLiveMeeting } from '../../utils/liveMeetingSync';
+import { LiveClassroomRoom } from '../live/LiveClassroomRoom';
 import { PWAInstallButton } from '../PWAInstallButton';
 import { SendQueueModal } from '../SendQueueModal';
 import { TeacherAttendanceTab } from './TeacherAttendanceTab';
 import { TeacherDashboardTab } from './TeacherDashboardTab';
+import { TeacherLiveTab } from './TeacherLiveTab';
 import { TeacherMarksTab } from './TeacherMarksTab';
 import {
   ConfirmModal,
@@ -81,6 +88,10 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
   const [activeTab, setActiveTab] = useState<TeacherTab>('dashboard');
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayIsoDate());
   const [selectedExamId, setSelectedExamId] = useState<string>('');
+  const [activeLiveSession, setActiveLiveSession] = useState<{
+    meeting: LiveMeetingDoc;
+    pinAuthProof: string;
+  } | null>(null);
 
   // Modal states
   const [showCreateClass, setShowCreateClass] = useState(false);
@@ -528,9 +539,9 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     }
     if (data.id) {
       const existingStu = db.students.find((s) => s.id === data.id);
-      if (existingStu && existingStu.uniqueCode !== data.uniqueCode) {
-        pendingRevokedCodesRef.current.add(existingStu.uniqueCode);
-      }
+      const immutableCode = existingStu?.uniqueCode?.trim()
+        ? existingStu.uniqueCode
+        : data.uniqueCode;
       mutateDb((prev) => ({
         ...prev,
         students: prev.students.map((s) =>
@@ -539,7 +550,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
                 ...s,
                 name: data.name,
                 rollNo: data.rollNo,
-                uniqueCode: data.uniqueCode,
+                uniqueCode: immutableCode,
                 guardianName: data.guardianName,
                 guardianPhoneE164: data.guardianPhoneE164,
                 whatsappConsent: data.whatsappConsent,
@@ -565,31 +576,8 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         ...prev,
         students: [...prev.students, newStudent]
       }));
-      showToast(`Student "${data.name}" added! Unique ID: ${data.uniqueCode}`, 'success');
+      showToast(`Student "${data.name}" added! Permanent ID: ${data.uniqueCode}`, 'success');
     }
-  };
-
-  const handleRegenerateStudentCode = (studentId: string) => {
-    const stu = db.students.find((s) => s.id === studentId);
-    if (!stu) return;
-    setConfirmState({
-      title: 'Regenerate Unique Access ID?',
-      message: `Regenerate Unique ID for ${stu.name}? Their previous ID (${stu.uniqueCode}) will immediately stop working.`,
-      confirmLabel: 'Regenerate',
-      onConfirm: () => {
-        pendingRevokedCodesRef.current.add(stu.uniqueCode);
-        const used = new Set(existingUniqueCodes);
-        const newCode = generateUniqueStudentCode(used);
-        mutateDb((prev) => ({
-          ...prev,
-          students: prev.students.map((s) =>
-            s.id === studentId ? { ...s, uniqueCode: newCode } : s
-          )
-        }));
-        setConfirmState(null);
-        showToast(`New Unique ID for ${stu.name}: ${newCode}`, 'success');
-      }
-    });
   };
 
   const handleDeleteStudent = (student: Student) => {
@@ -685,6 +673,12 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
       label: 'Dashboard',
       mobLabel: 'Dash',
       icon: <LayoutDashboard className="w-4 h-4" />
+    },
+    {
+      id: 'live',
+      label: 'Live Class',
+      mobLabel: 'Live',
+      icon: <Video className="w-4 h-4" />
     },
     {
       id: 'attendance',
@@ -939,6 +933,60 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
             />
           )}
 
+          {activeTab === 'live' && activeClass && (
+            <TeacherLiveTab
+              db={db}
+              activeClass={activeClass}
+              classStudents={classStudents}
+              pinAuthProof={
+                db.profile.teacherPin ? db.profile.teacherPin : ''
+              }
+              onStartLiveMeeting={(meeting, proof) => {
+                setActiveLiveSession({ meeting, pinAuthProof: proof });
+              }}
+              onCommitAttendance={(classId, date, attendanceMap) => {
+                mutateDb((prev) => {
+                  const key = `${date}_${classId}`;
+                  const existing = prev.attendance[key] || {};
+                  return {
+                    ...prev,
+                    attendance: {
+                      ...prev.attendance,
+                      [key]: { ...existing, ...attendanceMap }
+                    }
+                  };
+                });
+              }}
+              showToast={showToast}
+            />
+          )}
+
+          {activeLiveSession && (
+            <LiveClassroomRoom
+              role="teacher"
+              initialMeeting={activeLiveSession.meeting}
+              participantId="HOST_TEACHER"
+              participantName={db.profile.fullName || 'Teacher'}
+              enrolledStudents={classStudents}
+              pinAuthProof={activeLiveSession.pinAuthProof}
+              onExitRoom={async (summary) => {
+                if (summary) {
+                  try {
+                    await endLiveMeeting({
+                      db,
+                      meeting: activeLiveSession.meeting,
+                      pinAuthProof: activeLiveSession.pinAuthProof
+                    });
+                  } catch {
+                    // Ignore already ended
+                  }
+                }
+                setActiveLiveSession(null);
+              }}
+              showToast={showToast}
+            />
+          )}
+
           {activeTab === 'attendance' && (
             <TeacherAttendanceTab
               profile={db.profile}
@@ -987,7 +1035,6 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
                 setShowStudentModal(true);
               }}
               onOpenImportCsv={() => setShowImportCsv(true)}
-              onRegenerateCode={handleRegenerateStudentCode}
               onDeleteStudent={handleDeleteStudent}
               showToast={showToast}
             />

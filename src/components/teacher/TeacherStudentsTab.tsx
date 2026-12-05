@@ -6,9 +6,9 @@ import {
   Edit2,
   FileDown,
   IdCard,
-  RefreshCw,
   Search,
   Send,
+  Share2,
   Trash2,
   Upload,
   UserPlus,
@@ -25,7 +25,6 @@ interface TeacherStudentsTabProps {
   onOpenAddStudent: () => void;
   onOpenEditStudent: (student: Student) => void;
   onOpenImportCsv: () => void;
-  onRegenerateCode: (studentId: string) => void;
   onDeleteStudent: (student: Student) => void;
   showToast: (message: string, type?: ToastType) => void;
 }
@@ -37,7 +36,6 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
   onOpenAddStudent,
   onOpenEditStudent,
   onOpenImportCsv,
-  onRegenerateCode,
   onDeleteStudent,
   showToast
 }) => {
@@ -98,6 +96,39 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
     showToast(`Student Pass downloaded for ${student.name} (${student.uniqueCode})`, 'success');
   };
 
+  const handleShareStudentId = async (student: Student) => {
+    const code = (student.uniqueCode || '').trim().toUpperCase();
+    if (!code) return;
+    const cls = db.classes.find((c) => c.id === student.classId) || activeClass;
+    const portalUrl = typeof window !== 'undefined' ? window.location.origin : '';
+    const shareText = `AttendMark v3.0 Student Access\nStudent: ${student.name} (Roll ${
+      student.rollNo
+    }, ${cls ? cls.name : 'Class'})\nPermanent Student ID: ${code}\n${
+      portalUrl ? `Portal: ${portalUrl}\n` : ''
+    }Open AttendMark -> Student Mode and enter this ID to view attendance, marks, and join live classes.`;
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `AttendMark ID - ${student.name}`,
+          text: shareText
+        });
+        return;
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') return;
+      }
+    }
+
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(shareText)
+        .then(() => showToast(`Shareable Student ID invite copied for ${student.name}`, 'success'))
+        .catch(() => showToast(`Permanent ID: ${code}`, 'info'));
+    } else {
+      showToast(`Permanent ID: ${code}`, 'info');
+    }
+  };
+
   const handleShareCodeWhatsApp = (student: Student) => {
     if (!student.guardianPhoneE164) {
       showToast('Guardian phone number is missing for this student', 'error');
@@ -106,11 +137,11 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
     const cls = db.classes.find((c) => c.id === student.classId) || activeClass;
     const msg = `Hello ${
       student.guardianName || 'Guardian'
-    },\n\nHere is the AttendMark v2.0 Student Portal access for *${student.name}* (Roll: ${
+    },\n\nHere is the AttendMark v3.0 Student Portal access for *${student.name}* (Roll: ${
       student.rollNo
-    }, ${cls ? cls.name : 'Class'}):\n\nUnique Student No: *${
+    }, ${cls ? cls.name : 'Class'}):\n\nPermanent Student ID: *${
       student.uniqueCode
-    }*\n\nOpen AttendMark, choose *Student Mode*, and enter this Unique No. to view attendance, exam marks, report cards, and class notices.\n\nRegards,\n${
+    }*\n\nOpen AttendMark, choose *Student Mode*, and enter this Unique ID to view attendance, exam marks, report cards, notices, and join live classes.\n\nRegards,\n${
       db.profile.fullName || 'Teacher'
     }\n${db.profile.schoolName || 'AttendMark Academy'}`;
     if (!openWhatsAppLink(student.guardianPhoneE164, msg)) {
@@ -213,17 +244,17 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
                           type="button"
                           onClick={() => handleCopyCode(s.uniqueCode)}
                           className="p-1 text-slate-400 hover:text-indigo-600 rounded transition"
-                          title="Copy Unique No."
+                          title="Copy Permanent Student ID"
                         >
                           <Copy className="w-3.5 h-3.5" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => onRegenerateCode(s.id)}
-                          className="p-1 text-slate-400 hover:text-amber-600 rounded transition"
-                          title="Regenerate Unique No."
+                          onClick={() => void handleShareStudentId(s)}
+                          className="p-1 text-slate-400 hover:text-sky-600 rounded transition"
+                          title="Share Student ID Invite"
                         >
-                          <RefreshCw className="w-3.5 h-3.5" />
+                          <Share2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>

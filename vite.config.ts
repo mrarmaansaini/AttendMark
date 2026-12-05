@@ -7,6 +7,26 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    {
+      name: 'meeting-config-api',
+      configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+          if (req.url === '/api/meeting/config') {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(
+              JSON.stringify({
+                livekitConfigured: false,
+                livekitUrl: null,
+                maxRecommendedP2P: 999999,
+                engine: 'ultracast-infinity'
+              })
+            );
+            return;
+          }
+          next();
+        });
+      }
+    },
     VitePWA({
       registerType: 'autoUpdate',
       includeAssets: [
@@ -51,7 +71,7 @@ export default defineConfig({
       workbox: {
         cleanupOutdatedCaches: true,
         navigateFallbackDenylist: [/^\/api/, /^\/__/],
-        maximumFileSizeToCacheInBytes: 4 * 1024 * 1024,
+        maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
         runtimeCaching: [
           {
@@ -92,7 +112,6 @@ export default defineConfig({
   ],
   server: {
     host: '0.0.0.0',
-    port: 3000,
-    allowedHosts: true
+    port: 3000
   }
 });
