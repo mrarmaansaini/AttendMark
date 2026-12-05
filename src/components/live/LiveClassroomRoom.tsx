@@ -6,13 +6,13 @@ import {
   ChevronRight,
   Eraser,
   FlipHorizontal,
-  Hand,
   HelpCircle,
   Lock,
   Maximize2,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
   MonitorOff,
   MonitorUp,
   PanelRightOpen,
@@ -31,6 +31,7 @@ import {
   Video,
   VideoOff,
   Volume2,
+  VolumeX,
   X
 } from 'lucide-react';
 import {
@@ -184,7 +185,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const [strokes, setStrokes] = useState<WhiteboardStroke[]>([]);
 
   const [sidePanel, setSidePanel] = useState<'chat' | 'people' | 'polls' | 'qa'>('chat');
-  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(true);
+  const [sidePanelOpen, setSidePanelOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
   const [chatInput, setChatInput] = useState('');
   const [qaInput, setQaInput] = useState('');
   const [pollQuestion, setPollQuestion] = useState('');
@@ -197,6 +200,8 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const [handRaised, setHandRaised] = useState(false);
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
+  const [speakingMap, setSpeakingMap] = useState<Record<string, boolean>>({});
+  const [recentSpeakers, setRecentSpeakers] = useState<Record<string, number>>({});
 
   const [rawStream, setRawStream] = useState<MediaStream | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -297,6 +302,10 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const canDrawOnBoard = role === 'teacher' || meeting.allowWhiteboardDraw;
   const canDrawOnBoardRef = useRef(canDrawOnBoard);
   canDrawOnBoardRef.current = canDrawOnBoard;
+  const admittedParticipantsRefForAudio = useRef<ParticipantItem[]>([]);
+  admittedParticipantsRefForAudio.current = participants.filter(
+    (p) => p.lobbyStatus === 'admitted'
+  );
 
   // Unlock Web Audio on user interaction in the meet room
   useEffect(() => {
@@ -308,6 +317,129 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       window.removeEventListener('keydown', unlock);
     };
   }, []);
+
+  // Keep fullscreen state synced with browser Escape/fullscreen gestures
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullScreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  // Monitor audio levels across local and remote streams to highlight & promote active speakers
+  useEffect(() => {
+    if (!isAdmitted || typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    let ctx: AudioContext | null = null;
+    try {
+      ctx = new AudioCtx();
+    } catch {
+      return;
+    }
+
+    const analysers: Array<{
+      id: string;
+      analyser: AnalyserNode;
+      data: Uint8Array<ArrayBuffer>;
+      source: MediaStreamAudioSourceNode;
+      muted: boolean;
+    }> = [];
+
+    const attachStream = (id: string, stream: MediaStream | null | undefined, muted: boolean) => {
+      if (!ctx || !stream) return;
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0) return;
+      try {
+        const audioOnlyStream = new MediaStream(audioTracks);
+        const source = ctx.createMediaStreamSource(audioOnlyStream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.65;
+        source.connect(analyser);
+        const data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+        analysers.push({ id, analyser, data, source, muted });
+      } catch {
+        // Ignore streams without playable audio source
+      }
+    };
+
+    attachStream('self', localStream, micMuted);
+    admittedParticipantsRefForAudio.current.forEach((p) => {
+      if (p.participantId !== participantId) {
+        attachStream(p.participantId, remoteStreams[p.participantId], p.micMuted);
+      }
+    });
+
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+
+    const lastChangeMap: Record<string, boolean> = {};
+    const interval = window.setInterval(() => {
+      if (ctx && ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const nextSpeaking: Record<string, boolean> = {};
+      const now = Date.now();
+      let speakingChanged = false;
+      const newlySpokeIds: string[] = [];
+
+      analysers.forEach((entry) => {
+        if (entry.muted) {
+          nextSpeaking[entry.id] = false;
+        } else {
+          entry.analyser.getByteFrequencyData(entry.data);
+          let sum = 0;
+          for (let i = 0; i < entry.data.length; i += 1) {
+            sum += entry.data[i];
+          }
+          const avg = sum / Math.max(1, entry.data.length);
+          const isSpeakingNow = avg > 14;
+          nextSpeaking[entry.id] = isSpeakingNow;
+          if (isSpeakingNow && !lastChangeMap[entry.id]) {
+            newlySpokeIds.push(entry.id);
+          }
+        }
+        if (Boolean(lastChangeMap[entry.id]) !== Boolean(nextSpeaking[entry.id])) {
+          speakingChanged = true;
+          lastChangeMap[entry.id] = Boolean(nextSpeaking[entry.id]);
+        }
+      });
+
+      if (speakingChanged) {
+        setSpeakingMap(nextSpeaking);
+      }
+      if (newlySpokeIds.length > 0) {
+        setRecentSpeakers((prev) => {
+          const updated = { ...prev };
+          newlySpokeIds.forEach((id) => {
+            updated[id] = now;
+          });
+          return updated;
+        });
+      }
+    }, 220);
+
+    return () => {
+      window.clearInterval(interval);
+      analysers.forEach((entry) => {
+        try {
+          entry.source.disconnect();
+          entry.analyser.disconnect();
+        } catch {
+          // Ignore disconnect error
+        }
+      });
+      if (ctx && ctx.state !== 'closed') {
+        void ctx.close().catch(() => {});
+      }
+    };
+  }, [isAdmitted, localStream, micMuted, participantId, participants, remoteStreams]);
 
   // Pre-warm MediaPipe segmenter smoothly after entering room
   useEffect(() => {
@@ -1399,17 +1531,53 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   const waitingStudents = participants.filter((p) => p.lobbyStatus === 'waiting');
   const admittedParticipants = participants.filter((p) => p.lobbyStatus === 'admitted');
+
+  // Compute CSS Grid order so pinned/presenting tile is 1st, active speaker rises to front, followed by recent speakers & raised hands
+  const getTileOrder = useCallback(
+    (tileKey: string, isPresenting: boolean, isHandRaised: boolean, isHost: boolean) => {
+      if (pinnedId === tileKey || isPresenting) return 0;
+      if (speakingMap[tileKey]) return 1;
+      const spokeAt = recentSpeakers[tileKey] || 0;
+      if (spokeAt > 0) {
+        const ageSec = Math.floor((Date.now() - spokeAt) / 1000);
+        if (ageSec < 12) return 2 + Math.min(11, ageSec);
+      }
+      if (isHandRaised) return 20;
+      if (isHost) return 30;
+      return 40;
+    },
+    [pinnedId, recentSpeakers, speakingMap]
+  );
+
   const sortedAdmittedParticipants = useMemo(() => {
     return [...admittedParticipants].sort((a, b) => {
-      if (pinnedId === a.participantId) return -1;
-      if (pinnedId === b.participantId) return 1;
-      const aHand = a.handRaisedAt || 0;
-      const bHand = b.handRaisedAt || 0;
-      return bHand - aHand;
+      const aOrder = getTileOrder(
+        a.participantId,
+        Boolean(remoteScreenSharing[a.participantId]),
+        a.handRaisedAt > 0,
+        a.role === 'teacher'
+      );
+      const bOrder = getTileOrder(
+        b.participantId,
+        Boolean(remoteScreenSharing[b.participantId]),
+        b.handRaisedAt > 0,
+        b.role === 'teacher'
+      );
+      if (aOrder !== bOrder) return aOrder - bOrder;
+      return (b.handRaisedAt || 0) - (a.handRaisedAt || 0);
     });
-  }, [admittedParticipants, pinnedId]);
+  }, [admittedParticipants, getTileOrder, remoteScreenSharing]);
+
   const hasVideoTrack = Boolean(localStream && localStream.getVideoTracks().length > 0);
   const hasAudioTrack = Boolean(localStream && localStream.getAudioTracks().length > 0);
+  const selfIsSpotlight = isScreenSharing || pinnedId === 'self';
+  const selfIsSpeaking = Boolean(speakingMap['self']) && !micMuted && hasAudioTrack;
+  const selfTileOrder = getTileOrder(
+    'self',
+    isScreenSharing,
+    role === 'student' && handRaised,
+    role === 'teacher'
+  );
 
   if (!isAdmitted) {
     return (
@@ -1440,20 +1608,21 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   return (
     <div className="fixed inset-0 bg-slate-950 text-white z-50 flex flex-col">
       {/* Top Bar */}
-      <header className="h-14 px-4 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center space-x-3 min-w-0">
-          <span className="px-2 py-0.5 rounded-md bg-rose-600 text-[10px] font-extrabold uppercase tracking-wider shrink-0">
-            Live
+      <header className="h-12 sm:h-14 px-3 sm:px-4 border-b border-slate-800/80 bg-slate-900/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0">
+        <div className="flex items-center space-x-2.5 min-w-0">
+          <span className="px-2 py-0.5 rounded-full bg-rose-600 text-[10px] font-extrabold uppercase tracking-wider shrink-0 flex items-center space-x-1">
+            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+            <span>Live</span>
           </span>
-          <div className="truncate">
-            <h2 className="text-sm font-bold truncate">{meeting.title}</h2>
-            <p className="text-[11px] text-slate-400 truncate">
-              {meeting.className} &middot; {admittedParticipants.length} in room
+          <div className="min-w-0">
+            <h2 className="text-xs sm:text-sm font-bold truncate leading-tight">{meeting.title}</h2>
+            <p className="text-[10px] sm:text-[11px] text-slate-400 truncate leading-tight">
+              {meeting.className} &middot; {admittedParticipants.length} in meet
             </p>
           </div>
         </div>
 
-        <div className="flex items-center space-x-2">
+        <div className="flex items-center space-x-1.5 sm:space-x-2 shrink-0">
           {role === 'teacher' && (
             <>
               <button
@@ -1463,11 +1632,13 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     activeStageMode: meeting.activeStageMode === 'grid' ? 'whiteboard' : 'grid'
                   })
                 }
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 ${
+                className={`p-2 sm:px-3 sm:py-1.5 rounded-full text-xs font-bold transition flex items-center space-x-1.5 ${
                   meeting.activeStageMode === 'whiteboard'
                     ? 'bg-indigo-600 text-white'
                     : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                 }`}
+                title={meeting.activeStageMode === 'whiteboard' ? 'Video Grid' : 'Whiteboard'}
+                aria-label="Toggle Whiteboard"
               >
                 <PenTool className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">
@@ -1482,28 +1653,19 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     locked: !meeting.locked
                   })
                 }
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center space-x-1.5"
+                className="p-2 sm:px-3 sm:py-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center space-x-1.5 transition"
+                title={meeting.locked ? 'Unlock Room' : 'Lock Room'}
+                aria-label="Toggle Room Lock"
               >
                 {meeting.locked ? (
                   <Lock className="w-3.5 h-3.5 text-amber-400" />
                 ) : (
                   <Unlock className="w-3.5 h-3.5 text-emerald-400" />
                 )}
-                <span className="hidden sm:inline">{meeting.locked ? 'Locked' : 'Lock Room'}</span>
+                <span className="hidden sm:inline">{meeting.locked ? 'Locked' : 'Lock'}</span>
               </button>
             </>
           )}
-
-          <button
-            type="button"
-            onClick={() => setShowSettingsModal(true)}
-            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center space-x-1.5 transition"
-            title="Meet Settings"
-            aria-label="Open Meet Settings"
-          >
-            <Settings className="w-3.5 h-3.5 text-indigo-400" />
-            <span className="hidden sm:inline">Settings</span>
-          </button>
 
           <button
             type="button"
@@ -1516,28 +1678,52 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 setIsFullScreen(false);
               }
             }}
-            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
-            title="Toggle Full Screen"
+            className="p-2 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
+            title={isFullScreen ? 'Exit Full Screen' : 'Full Screen'}
             aria-label="Toggle Full Screen"
           >
-            <Maximize2 className="w-4 h-4 text-sky-400" />
+            {isFullScreen ? (
+              <Minimize2 className="w-4 h-4 text-sky-400" />
+            ) : (
+              <Maximize2 className="w-4 h-4 text-sky-400" />
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => void handleLeaveOrEnd()}
-            className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-extrabold flex items-center space-x-1.5"
+            className="px-3 sm:px-3.5 py-1.5 rounded-full bg-rose-600 hover:bg-rose-700 text-xs font-extrabold flex items-center space-x-1.5 shadow-lg shadow-rose-950/50 transition"
           >
             <PhoneOff className="w-3.5 h-3.5" />
-            <span>{role === 'teacher' ? 'End Class' : 'Leave'}</span>
+            <span>{role === 'teacher' ? 'End' : 'Leave'}</span>
           </button>
         </div>
       </header>
 
-      {/* Main Stage + Single Right-Side Panel (Chat, People, Polls, Q&A) */}
-      <div className="flex-1 min-h-0 flex flex-row">
+      {/* Main Stage + Responsive Right Drawer / Mobile Bottom Sheet */}
+      <div className="flex-1 min-h-0 flex flex-row relative">
         {/* Stage */}
-        <div className="flex-1 min-w-0 min-h-0 p-4 flex flex-col gap-3">
+        <div className="flex-1 min-w-0 min-h-0 p-2.5 sm:p-4 flex flex-col gap-2.5">
+          {role === 'teacher' && waitingStudents.length > 0 && !sidePanelOpen && (
+            <button
+              type="button"
+              onClick={() => {
+                setSidePanel('people');
+                setSidePanelOpen(true);
+              }}
+              className="px-3.5 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/40 text-amber-200 text-xs font-bold flex items-center justify-between gap-2 hover:bg-amber-500/25 transition shrink-0"
+            >
+              <span className="flex items-center space-x-2 truncate">
+                <Users className="w-4 h-4 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {waitingStudents.length} student{waitingStudents.length > 1 ? 's' : ''} waiting to join
+                </span>
+              </span>
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-extrabold shrink-0">
+                Review
+              </span>
+            </button>
+          )}
           {(mediaStatus === 'denied' || mediaStatus === 'unavailable' || mediaErrorMsg) && (
             <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center space-x-2 text-amber-200">
@@ -1696,15 +1882,24 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               <div ref={whiteboardContainerRef} className="flex-1 w-full h-full cursor-crosshair" />
             </div>
           ) : (
-            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 overflow-y-auto content-start">
+            <div className="flex-1 min-h-0 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 sm:gap-3 overflow-y-auto content-start items-start pb-2">
               {/* Self tile */}
               <div
+                style={{ order: selfIsSpotlight ? -1 : selfTileOrder }}
                 className={`relative rounded-3xl overflow-hidden flex items-center justify-center border transition-all ${
-                  isScreenSharing || pinnedId === 'self'
-                    ? 'col-span-full min-h-[320px] sm:min-h-[460px] bg-slate-950 border-indigo-500/60 shadow-xl'
+                  selfIsSpotlight
+                    ? 'col-span-full order-first h-[230px] sm:h-[360px] lg:h-[420px] bg-slate-950 border-indigo-500/70 shadow-xl'
                     : cameraBg === 'translucent' && !camOff && hasVideoTrack
-                      ? 'h-44 sm:h-52 bg-white/10 backdrop-blur-xl border-white/30 shadow-lg shadow-indigo-500/10'
-                      : 'h-44 sm:h-52 bg-slate-900 border-slate-800'
+                      ? `h-32 max-h-32 bg-white/10 backdrop-blur-xl shadow-lg shadow-indigo-500/10 ${
+                          selfIsSpeaking
+                            ? 'border-emerald-400 ring-2 ring-emerald-400/70'
+                            : 'border-white/30'
+                        }`
+                      : `h-32 max-h-32 bg-slate-950 ${
+                          selfIsSpeaking
+                            ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-500/20'
+                            : 'border-slate-800'
+                        }`
                 }`}
               >
                 <video
@@ -1712,92 +1907,112 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   autoPlay
                   muted
                   playsInline
-                  className={`w-full h-full transition-transform ${
-                    isScreenSharing ? 'object-contain' : 'object-cover'
-                  } ${
+                  className={`w-full h-full object-contain transition-transform ${
                     !isScreenSharing && mirrorMode === 'self' ? 'scale-x-[-1]' : 'scale-x-100'
                   } ${!isScreenSharing && (camOff || !hasVideoTrack) ? 'hidden' : ''}`}
                 />
                 {!isScreenSharing && (camOff || !hasVideoTrack) && (
-                  <div className="flex flex-col items-center space-y-2">
-                    <div className="w-14 h-14 rounded-full bg-indigo-600/30 text-indigo-300 flex items-center justify-center font-extrabold text-xl">
+                  <div className="flex flex-col items-center space-y-1">
+                    <div
+                      className={`w-11 h-11 rounded-full flex items-center justify-center font-extrabold text-base ${
+                        selfIsSpeaking
+                          ? 'bg-emerald-500/25 text-emerald-300 ring-2 ring-emerald-400'
+                          : 'bg-indigo-600/30 text-indigo-300'
+                      }`}
+                    >
                       {participantName.charAt(0).toUpperCase()}
                     </div>
                     {!hasVideoTrack && mediaStatus !== 'requesting' && (
-                      <span className="text-[11px] text-slate-400">
-                        {hasAudioTrack ? 'Audio Only' : 'Camera Off'}
+                      <span className="text-[10px] text-slate-400">
+                        {hasAudioTrack ? 'Audio Only' : 'Cam Off'}
                       </span>
                     )}
                   </div>
                 )}
 
                 {isScreenSharing ? (
-                  <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-indigo-600/90 text-white text-[11px] font-bold flex items-center space-x-1.5 shadow">
-                    <MonitorUp className="w-3.5 h-3.5" />
-                    <span>Presenting Screen</span>
+                  <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-indigo-600/90 text-white text-[10px] font-bold flex items-center space-x-1 shadow">
+                    <MonitorUp className="w-3 h-3" />
+                    <span>Presenting</span>
                   </div>
                 ) : (
                   (cameraBg !== 'none' || mirrorMode !== 'self') &&
                   !camOff &&
                   hasVideoTrack && (
-                    <div className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-slate-950/65 backdrop-blur-sm border border-white/15 text-[10px] font-semibold text-indigo-200 flex items-center space-x-1">
-                      <Sparkles className="w-3 h-3 text-indigo-400" />
-                      <span>
-                        {CAMERA_BACKGROUND_PRESETS.find((b) => b.id === cameraBg)?.label || 'Original'}
-                        {mirrorMode === 'all'
-                          ? ' · Mirror All'
-                          : mirrorMode === 'none'
-                            ? ' · True View'
-                            : ''}
+                    <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-slate-950/70 backdrop-blur-sm border border-white/15 text-[9px] font-semibold text-indigo-200 flex items-center space-x-1">
+                      <Sparkles className="w-2.5 h-2.5 text-indigo-400" />
+                      <span className="max-w-[70px] truncate">
+                        {CAMERA_BACKGROUND_PRESETS.find((b) => b.id === cameraBg)?.label || 'Effect'}
                       </span>
                     </div>
                   )
                 )}
 
                 {role === 'student' && handRaised && !isScreenSharing && (
-                  <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[11px] font-extrabold flex items-center space-x-1 shadow">
-                    <span>✋ Hand Raised</span>
+                  <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-extrabold flex items-center space-x-1 shadow">
+                    <span>✋</span>
+                    <span className="hidden sm:inline">Hand</span>
                   </div>
                 )}
 
                 <button
                   type="button"
                   onClick={() => setPinnedId(pinnedId === 'self' ? null : 'self')}
-                  className="absolute top-2.5 right-2.5 p-1.5 rounded-xl bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
-                  title={pinnedId === 'self' ? 'Unpin' : 'Pin to Full Screen'}
+                  className="absolute top-2 right-2 p-1.5 rounded-full bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
+                  title={pinnedId === 'self' ? 'Unpin' : 'Pin to Spotlight'}
                 >
-                  <Pin className={`w-3.5 h-3.5 ${pinnedId === 'self' ? 'text-indigo-400 rotate-45' : ''}`} />
+                  <Pin className={`w-3 h-3 ${pinnedId === 'self' ? 'text-indigo-400 rotate-45' : ''}`} />
                 </button>
 
-                <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-semibold flex items-center space-x-1.5">
-                  <span>
-                    {participantName} (You{role === 'teacher' ? ' · Host' : ''})
-                  </span>
-                  {(micMuted || !hasAudioTrack) && <MicOff className="w-3.5 h-3.5 text-rose-400" />}
+                <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between pointer-events-none">
+                  <div className="px-2 py-0.5 rounded-full bg-slate-950/80 backdrop-blur-sm text-[10px] sm:text-[11px] font-semibold flex items-center space-x-1 max-w-full truncate">
+                    {selfIsSpeaking && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {participantName} (You{role === 'teacher' ? ' · Host' : ''})
+                    </span>
+                    {(micMuted || !hasAudioTrack) && (
+                      <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
+                    )}
+                  </div>
                 </div>
               </div>
 
               {/* Other admitted participants */}
               {sortedAdmittedParticipants
                 .filter((p) => p.participantId !== participantId)
-                .map((p) => (
-                  <RemoteParticipantTile
-                    key={p.participantId}
-                    participant={p}
-                    stream={remoteStreams[p.participantId]}
-                    isPresentingScreen={Boolean(remoteScreenSharing[p.participantId])}
-                    speakerDeviceId={selectedSpeakerId}
-                    isPinned={pinnedId === p.participantId}
-                    onPin={() => setPinnedId(pinnedId === p.participantId ? null : p.participantId)}
-                  />
-                ))}
+                .map((p) => {
+                  const pPresenting = Boolean(remoteScreenSharing[p.participantId]);
+                  const pOrder = getTileOrder(
+                    p.participantId,
+                    pPresenting,
+                    p.handRaisedAt > 0,
+                    p.role === 'teacher'
+                  );
+                  return (
+                    <RemoteParticipantTile
+                      key={p.participantId}
+                      participant={p}
+                      stream={remoteStreams[p.participantId]}
+                      isPresentingScreen={pPresenting}
+                      speakerDeviceId={selectedSpeakerId}
+                      isPinned={pinnedId === p.participantId}
+                      isSpeaking={Boolean(speakingMap[p.participantId]) && !p.micMuted}
+                      gridOrder={pOrder}
+                      onPin={() =>
+                        setPinnedId(pinnedId === p.participantId ? null : p.participantId)
+                      }
+                    />
+                  );
+                })}
             </div>
           )}
 
-          {/* Bottom Media Controls */}
-          <div className="fixed bottom-0 left-0 right-0 z-50 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 p-2.5 sm:p-3 sm:relative sm:bottom-auto sm:bg-transparent sm:border-0 shadow-2xl flex flex-wrap items-center justify-center gap-2 sm:gap-2.5 py-1">
+          {/* Google Meet-Style Floating Bottom Control Dock */}
+          <div className="relative shrink-0 pt-1">
             {showCameraEffects && (
-              <div className="absolute bottom-full mb-2.5 left-1/2 -translate-x-1/2 w-[min(94vw,26rem)] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-4 space-y-3.5 z-30">
+              <div className="absolute bottom-full mb-2.5 left-1/2 -translate-x-1/2 w-[min(94vw,26rem)] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-4 space-y-3.5 z-50">
                 <div className="flex items-center justify-between">
                   <div>
                     <h3 className="text-xs font-extrabold text-white flex items-center space-x-1.5">
@@ -1889,114 +2104,203 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={() => void toggleMic()}
-              className={`p-3 rounded-2xl transition ${
-                micMuted || !hasAudioTrack
-                  ? 'bg-rose-600 text-white'
-                  : 'bg-slate-800 hover:bg-slate-700 text-white'
-              }`}
-              title={micMuted || !hasAudioTrack ? 'Unmute / Enable Mic' : 'Mute Mic'}
-            >
-              {micMuted || !hasAudioTrack ? (
-                <MicOff className="w-5 h-5" />
-              ) : (
-                <Mic className="w-5 h-5" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => void toggleCam()}
-              className={`p-3 rounded-2xl transition ${
-                camOff || !hasVideoTrack
-                  ? 'bg-rose-600 text-white'
-                  : 'bg-slate-800 hover:bg-slate-700 text-white'
-              }`}
-              title={camOff || !hasVideoTrack ? 'Turn Camera On' : 'Turn Camera Off'}
-            >
-              {camOff || !hasVideoTrack ? (
-                <VideoOff className="w-5 h-5" />
-              ) : (
-                <Video className="w-5 h-5" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowCameraEffects((v) => !v)}
-              className={`px-3.5 py-3 rounded-2xl text-xs font-bold flex items-center space-x-1.5 transition ${
-                showCameraEffects || cameraBg !== 'none' || mirrorMode !== 'self'
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-              }`}
-              title="Select Camera Mirror View & Camera Backgrounds"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>BG &amp; Mirror</span>
-            </button>
-            {role === 'teacher' && (
+            <div className="mx-auto w-fit max-w-full bg-slate-900/95 backdrop-blur-xl border border-slate-800/90 rounded-full px-2 sm:px-3.5 py-1.5 shadow-2xl flex items-center gap-1 sm:gap-2 overflow-x-auto">
               <button
                 type="button"
-                onClick={() => void toggleScreenShare()}
-                className={`px-3.5 py-3 rounded-2xl text-xs font-bold flex items-center space-x-1.5 transition ${
-                  isScreenSharing
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
-                }`}
-                title={isScreenSharing ? 'Stop Sharing Screen' : 'Share Screen'}
-              >
-                {isScreenSharing ? (
-                  <MonitorOff className="w-4 h-4" />
-                ) : (
-                  <MonitorUp className="w-4 h-4" />
-                )}
-                <span className="hidden sm:inline">
-                  {isScreenSharing ? 'Stop Share' : 'Share Screen'}
-                </span>
-              </button>
-            )}
-            {role === 'student' && (
-              <button
-                type="button"
-                onClick={toggleHand}
-                className={`px-4 py-3 rounded-2xl text-xs font-bold flex items-center space-x-1.5 transition ${
-                  handRaised
-                    ? 'bg-amber-500 text-slate-950'
+                onClick={() => void toggleMic()}
+                className={`w-9 h-9 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shrink-0 transition ${
+                  micMuted || !hasAudioTrack
+                    ? 'bg-rose-600 text-white shadow-lg shadow-rose-950/40'
                     : 'bg-slate-800 hover:bg-slate-700 text-white'
                 }`}
+                title={micMuted || !hasAudioTrack ? 'Unmute / Enable Mic' : 'Mute Mic'}
+                aria-label="Toggle Microphone"
               >
-                <span className="text-sm">✋</span>
-                <span>{handRaised ? 'Lower Hand' : 'Raise Hand'}</span>
+                {micMuted || !hasAudioTrack ? (
+                  <MicOff className="w-4 h-4 sm:w-5 sm:h-5" />
+                ) : (
+                  <Mic className="w-4 h-4 sm:w-5 sm:h-5" />
+                )}
               </button>
-            )}
-            {role === 'teacher' && (
+
               <button
                 type="button"
-                onClick={() =>
-                  void updateMeetingControls(meeting.meetingId, pinAuthProof, {
-                    muteAllCounter: (meeting.muteAllCounter || 0) + 1
-                  })
-                }
-                className="px-4 py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-xs font-bold"
+                onClick={() => void toggleCam()}
+                className={`w-9 h-9 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shrink-0 transition ${
+                  camOff || !hasVideoTrack
+                    ? 'bg-rose-600 text-white shadow-lg shadow-rose-950/40'
+                    : 'bg-slate-800 hover:bg-slate-700 text-white'
+                }`}
+                title={camOff || !hasVideoTrack ? 'Turn Camera On' : 'Turn Camera Off'}
+                aria-label="Toggle Camera"
               >
-                Mute All
+                {camOff || !hasVideoTrack ? (
+                  <VideoOff className="w-4 h-4 sm:w-5 sm:h-5" />
+                ) : (
+                  <Video className="w-4 h-4 sm:w-5 sm:h-5" />
+                )}
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setShowSettingsModal(true)}
-              className="p-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
-              title="Audio, Video, Volume & Meet Settings"
-              aria-label="Open Meet Settings"
-            >
-              <Settings className="w-5 h-5" />
-            </button>
+
+              <button
+                type="button"
+                onClick={() => setShowCameraEffects((v) => !v)}
+                className={`h-9 sm:h-11 px-2.5 sm:px-3.5 rounded-full text-xs font-bold flex items-center space-x-1.5 shrink-0 transition ${
+                  showCameraEffects || cameraBg !== 'none' || mirrorMode !== 'self'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                }`}
+                title="Camera Mirror & Backgrounds"
+                aria-label="Camera Mirror and Backgrounds"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span className="hidden md:inline">BG &amp; Mirror</span>
+              </button>
+
+              {role === 'teacher' && (
+                <button
+                  type="button"
+                  onClick={() => void toggleScreenShare()}
+                  className={`h-9 sm:h-11 px-2.5 sm:px-3.5 rounded-full text-xs font-bold flex items-center space-x-1.5 shrink-0 transition ${
+                    isScreenSharing
+                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                  }`}
+                  title={isScreenSharing ? 'Stop Sharing Screen' : 'Share Screen'}
+                  aria-label="Toggle Screen Share"
+                >
+                  {isScreenSharing ? (
+                    <MonitorOff className="w-4 h-4" />
+                  ) : (
+                    <MonitorUp className="w-4 h-4" />
+                  )}
+                  <span className="hidden md:inline">
+                    {isScreenSharing ? 'Stop Share' : 'Share Screen'}
+                  </span>
+                </button>
+              )}
+
+              {role === 'student' && (
+                <button
+                  type="button"
+                  onClick={toggleHand}
+                  className={`h-9 sm:h-11 px-2.5 sm:px-4 rounded-full text-xs font-bold flex items-center space-x-1.5 shrink-0 transition ${
+                    handRaised
+                      ? 'bg-amber-500 text-slate-950 shadow-lg shadow-amber-950/30'
+                      : 'bg-slate-800 hover:bg-slate-700 text-white'
+                  }`}
+                  title={handRaised ? 'Lower Hand' : 'Raise Hand'}
+                >
+                  <span className="text-sm leading-none">✋</span>
+                  <span className="hidden sm:inline">{handRaised ? 'Lower' : 'Raise Hand'}</span>
+                </button>
+              )}
+
+              {role === 'teacher' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void updateMeetingControls(meeting.meetingId, pinAuthProof, {
+                      muteAllCounter: (meeting.muteAllCounter || 0) + 1
+                    })
+                  }
+                  className="h-9 sm:h-11 px-2.5 sm:px-3.5 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center space-x-1.5 shrink-0 transition"
+                  title="Mute All Students"
+                  aria-label="Mute All"
+                >
+                  <VolumeX className="w-4 h-4 text-rose-400" />
+                  <span className="hidden md:inline">Mute All</span>
+                </button>
+              )}
+
+              {/* Mobile Quick Panel Toggles (Google Meet style) */}
+              <div className="md:hidden h-5 w-px bg-slate-700/80 mx-0.5 shrink-0" />
+              <button
+                type="button"
+                onClick={() => handleSelectOrCollapseTab('chat')}
+                className={`md:hidden relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition ${
+                  sidePanelOpen && sidePanel === 'chat'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-800 text-slate-200'
+                }`}
+                aria-label="In-call messages"
+              >
+                <MessageSquare className="w-4 h-4" />
+                {chatMessages.length > 0 && (
+                  <span className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-indigo-500 text-white text-[9px] font-bold flex items-center justify-center">
+                    {chatMessages.length > 99 ? '99+' : chatMessages.length}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectOrCollapseTab('people')}
+                className={`md:hidden relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition ${
+                  sidePanelOpen && sidePanel === 'people'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-800 text-slate-200'
+                }`}
+                aria-label="People"
+              >
+                <Users className="w-4 h-4" />
+                {(admittedParticipants.length > 0 || (role === 'teacher' && waitingStudents.length > 0)) && (
+                  <span
+                    className={`absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-bold flex items-center justify-center ${
+                      role === 'teacher' && waitingStudents.length > 0
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-slate-600 text-white'
+                    }`}
+                  >
+                    {admittedParticipants.length + (role === 'teacher' ? waitingStudents.length : 0)}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectOrCollapseTab('polls')}
+                className={`md:hidden relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition ${
+                  sidePanelOpen && sidePanel === 'polls'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-800 text-slate-200'
+                }`}
+                aria-label="Polls"
+              >
+                <BarChart3 className="w-4 h-4" />
+                {polls.some((p) => p.isOpen) && (
+                  <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-emerald-400" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectOrCollapseTab('qa')}
+                className={`md:hidden relative w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition ${
+                  sidePanelOpen && sidePanel === 'qa'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-800 text-slate-200'
+                }`}
+                aria-label="Q&A"
+              >
+                <HelpCircle className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                className="w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center shrink-0 transition"
+                title="Audio, Video, Volume & Meet Settings"
+                aria-label="Open Meet Settings"
+              >
+                <Settings className="w-4 h-4 sm:w-5 sm:h-5" />
+              </button>
+            </div>
           </div>
         </div>
 
         {/* Single Right-Side Panel (Expanded Drawer or Collapsed Right Rail) for Chat, People, Polls & Q&A */}
         {sidePanelOpen ? (
-          <aside className="w-72 sm:w-80 border-l border-slate-800 bg-slate-900 flex flex-col shrink-0">
+          <aside className="fixed inset-x-0 top-12 bottom-[72px] z-40 rounded-t-3xl md:rounded-none md:static md:inset-auto md:w-80 border-t md:border-t-0 md:border-l border-slate-800 bg-slate-900/98 backdrop-blur-xl flex flex-col shrink-0 shadow-2xl overflow-hidden">
+            <div className="md:hidden flex justify-center pt-2 pb-1">
+              <div className="w-10 h-1 rounded-full bg-slate-700" />
+            </div>
             <div className="flex items-stretch border-b border-slate-800">
               <div className="grid grid-cols-4 flex-1 text-[11px] font-bold">
                 {(
@@ -2014,7 +2318,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => handleSelectOrCollapseTab(tab.id)}
+                    onClick={() => setSidePanel(tab.id)}
                     className={`py-2.5 px-1 flex items-center justify-center space-x-1 border-b-2 transition ${
                       sidePanel === tab.id
                         ? 'border-indigo-500 text-white bg-slate-800/50'
@@ -2029,11 +2333,12 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               <button
                 type="button"
                 onClick={() => setSidePanelOpen(false)}
-                className="px-2.5 border-l border-slate-800 text-slate-400 hover:text-white hover:bg-slate-800 transition flex items-center justify-center"
-                title="Collapse Panel"
-                aria-label="Collapse Chat, People, Polls and Q&A panel"
+                className="px-3 border-l border-slate-800 text-slate-400 hover:text-white hover:bg-slate-800 transition flex items-center justify-center"
+                title="Close Panel"
+                aria-label="Close Chat, People, Polls and Q&A panel"
               >
-                <ChevronRight className="w-4 h-4" />
+                <X className="w-4 h-4 md:hidden" />
+                <ChevronRight className="w-4 h-4 hidden md:block" />
               </button>
             </div>
 
@@ -2345,7 +2650,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             )}
           </aside>
         ) : (
-          <aside className="w-12 border-l border-slate-800 bg-slate-900 flex flex-col items-center py-2.5 gap-2 shrink-0">
+          <aside className="hidden md:flex w-12 border-l border-slate-800 bg-slate-900 flex-col items-center py-2.5 gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setSidePanelOpen(true)}
@@ -2479,31 +2784,62 @@ const RemoteParticipantTile: React.FC<{
   isPresentingScreen?: boolean;
   speakerDeviceId?: string;
   isPinned?: boolean;
+  isSpeaking?: boolean;
+  gridOrder?: number;
   onPin: () => void;
-}> = ({ participant, stream, isPresentingScreen = false, speakerDeviceId = '', isPinned = false, onPin }) => {
+}> = ({
+  participant,
+  stream,
+  isPresentingScreen = false,
+  speakerDeviceId = '',
+  isPinned = false,
+  isSpeaking = false,
+  gridOrder = 40,
+  onPin
+}) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const lastFrameRef = useRef<string | null>(null);
   const [frozenDataUrl, setFrozenDataUrl] = useState<string | null>(null);
+
+  const captureSnapshot = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || v.videoWidth <= 0 || v.videoHeight <= 0) return null;
+    try {
+      const c = document.createElement('canvas');
+      c.width = v.videoWidth;
+      c.height = v.videoHeight;
+      const ctx = c.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(v, 0, 0, c.width, c.height);
+      const url = c.toDataURL('image/jpeg', 0.85);
+      lastFrameRef.current = url;
+      return url;
+    } catch {
+      return null;
+    }
+  }, []);
 
   useEffect(() => {
     const el = videoRef.current;
-    if (el && stream) {
+    if (el && stream && !participant.camOff) {
       setFrozenDataUrl(null);
-      el.srcObject = stream;
-      void el.play().catch(() => {});
-    } else if (!stream && videoRef.current) {
-      const v = videoRef.current;
-      if (v.videoWidth > 0 && v.videoHeight > 0) {
-        const c = document.createElement('canvas');
-        c.width = v.videoWidth;
-        c.height = v.videoHeight;
-        const ctx = c.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(v, 0, 0, c.width, c.height);
-          setFrozenDataUrl(c.toDataURL('image/jpeg', 0.85));
-        }
+      if (el.srcObject !== stream) {
+        el.srcObject = stream;
       }
+      void el.play().catch(() => {});
+
+      // Keep recent frame buffered in case camera stops or connection drops abruptly
+      const snapInterval = window.setInterval(() => {
+        captureSnapshot();
+      }, 1500);
+      return () => window.clearInterval(snapInterval);
     }
-  }, [stream]);
+
+    const snap = captureSnapshot() || lastFrameRef.current;
+    if (snap) {
+      setFrozenDataUrl(snap);
+    }
+  }, [captureSnapshot, participant.camOff, stream]);
 
   useEffect(() => {
     const el = videoRef.current as (HTMLVideoElement & {
@@ -2514,53 +2850,75 @@ const RemoteParticipantTile: React.FC<{
     }
   }, [speakerDeviceId, stream]);
 
+  const showLiveVideo = Boolean(stream && !participant.camOff);
+  const showFrozen = !showLiveVideo && Boolean(frozenDataUrl);
+  const isSpotlight = isPresentingScreen || isPinned;
+
   return (
     <div
+      style={{ order: isSpotlight ? -1 : gridOrder }}
       className={`relative border rounded-3xl overflow-hidden flex items-center justify-center transition-all ${
-        isPresentingScreen || isPinned
-          ? 'col-span-full min-h-[300px] sm:min-h-[440px] bg-slate-950 border-indigo-500/60 shadow-xl'
-          : 'h-44 sm:h-52 bg-slate-900 border-slate-800'
+        isSpotlight
+          ? 'col-span-full order-first h-[230px] sm:h-[360px] lg:h-[420px] bg-slate-950 border-indigo-500/70 shadow-xl'
+          : `h-32 max-h-32 bg-slate-950 ${
+              isSpeaking
+                ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-500/20'
+                : 'border-slate-800'
+            }`
       }`}
     >
-      {stream && !participant.camOff ? (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          className={`w-full h-full ${isPresentingScreen ? 'object-contain' : 'object-cover'}`}
-        />
-      ) : frozenDataUrl && participant.camOff ? (
-        <img src={frozenDataUrl} className="w-full h-full object-cover" alt="Frozen Frame" />
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        className={`w-full h-full object-contain ${showLiveVideo ? '' : 'hidden'}`}
+      />
+      {showFrozen ? (
+        <img src={frozenDataUrl!} className="w-full h-full object-contain" alt="Frozen Frame" />
       ) : (
-        <div className="w-12 h-12 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center font-extrabold text-lg">
-          {(participant.name || 'U').charAt(0).toUpperCase()}
-        </div>
+        !showLiveVideo && (
+          <div
+            className={`w-11 h-11 rounded-full flex items-center justify-center font-extrabold text-base ${
+              isSpeaking
+                ? 'bg-emerald-500/25 text-emerald-300 ring-2 ring-emerald-400'
+                : 'bg-slate-800 text-slate-300'
+            }`}
+          >
+            {(participant.name || 'U').charAt(0).toUpperCase()}
+          </div>
+        )
       )}
       {isPresentingScreen && (
-        <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-indigo-600/90 text-white text-[11px] font-bold flex items-center space-x-1.5 shadow">
-          <MonitorUp className="w-3.5 h-3.5" />
-          <span>{participant.name} is presenting screen</span>
+        <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-indigo-600/90 text-white text-[10px] font-bold flex items-center space-x-1 shadow">
+          <MonitorUp className="w-3 h-3" />
+          <span className="truncate max-w-[140px]">{participant.name} presenting</span>
         </div>
       )}
       {participant.handRaisedAt > 0 && !isPresentingScreen && (
-        <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[11px] font-extrabold flex items-center space-x-1 shadow">
-          <span>✋ Hand Raised</span>
+        <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-extrabold flex items-center space-x-1 shadow">
+          <span>✋</span>
+          <span className="hidden sm:inline">Hand</span>
         </div>
       )}
       <button
         type="button"
         onClick={onPin}
-        className="absolute top-2.5 right-2.5 p-1.5 rounded-xl bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
-        title={isPinned ? 'Unpin' : 'Pin to Full Screen'}
+        className="absolute top-2 right-2 p-1.5 rounded-full bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
+        title={isPinned ? 'Unpin' : 'Pin to Spotlight'}
       >
-        <Pin className={`w-3.5 h-3.5 ${isPinned ? 'text-indigo-400 rotate-45' : ''}`} />
+        <Pin className={`w-3 h-3 ${isPinned ? 'text-indigo-400 rotate-45' : ''}`} />
       </button>
-      <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-semibold flex items-center space-x-1.5">
-        <span>
-          {participant.name}
-          {participant.role === 'teacher' ? ' · Host' : ''}
-        </span>
-        {participant.micMuted && <MicOff className="w-3.5 h-3.5 text-rose-400" />}
+      <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between pointer-events-none">
+        <div className="px-2 py-0.5 rounded-full bg-slate-950/80 backdrop-blur-sm text-[10px] sm:text-[11px] font-semibold flex items-center space-x-1 max-w-full truncate">
+          {isSpeaking && (
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+          )}
+          <span className="truncate">
+            {participant.name}
+            {participant.role === 'teacher' ? ' · Host' : ''}
+          </span>
+          {participant.micMuted && <MicOff className="w-3 h-3 text-rose-400 shrink-0" />}
+        </div>
       </div>
     </div>
   );
