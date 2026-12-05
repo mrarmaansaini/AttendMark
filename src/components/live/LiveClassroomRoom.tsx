@@ -657,7 +657,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       const pos = stage.getPointerPosition();
       if (!pos) return;
       activeStroke.points = [...activeStroke.points, pos.x, pos.y];
-      activeLine.points(activeStroke.points);
+      activeLine.setAttrs({ points: activeStroke.points });
       layer.batchDraw();
     });
 
