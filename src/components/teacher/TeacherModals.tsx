@@ -317,7 +317,7 @@ export const StudentFormModal: React.FC<StudentFormModalProps> = ({
             <label className="block text-xs font-semibold text-slate-600 mb-1">
               {isCodeLocked
                 ? 'Student Unique Access No. (Permanent · Cannot be recreated)'
-                : 'Student Unique Access No. (Auto-generated once on save)'}
+                : 'Student Unique Access No. (Auto-generated, or paste existing ID to link teacher)'}
             </label>
             <div className="flex space-x-2">
               <input
@@ -327,7 +327,7 @@ export const StudentFormModal: React.FC<StudentFormModalProps> = ({
                 onChange={(e) => {
                   if (!isCodeLocked) setUniqueCode(e.target.value);
                 }}
-                placeholder="Auto e.g. AM-48291A"
+                placeholder="Auto or paste existing AM-XXXXXX"
                 className={`flex-1 px-3.5 py-2 border border-slate-200 rounded-xl font-mono uppercase focus:outline-none ${
                   isCodeLocked
                     ? 'bg-slate-100 text-slate-600 cursor-not-allowed'
@@ -352,37 +352,53 @@ export const StudentFormModal: React.FC<StudentFormModalProps> = ({
                 </button>
               )}
             </div>
+            {!isCodeLocked && (
+              <p className="text-[11px] text-slate-500 mt-1">
+                If this student already has an AttendMark ID from another teacher, paste it here to
+                link both teachers to the same student account without changing their Security Code.
+              </p>
+            )}
           </div>
 
-          {editingStudent?.setupCode && (
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                One-Time Setup Code (Share for first login or after reset)
-              </label>
-              <div className="flex space-x-2">
-                <input
-                  type="text"
-                  readOnly
-                  value={editingStudent.setupCode}
-                  className="flex-1 px-3.5 py-2 border border-slate-200 rounded-xl font-mono font-bold uppercase bg-slate-100 text-slate-700 cursor-not-allowed focus:outline-none tabular-nums"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const code = editingStudent.setupCode || '';
-                    if (code && navigator.clipboard?.writeText) {
-                      navigator.clipboard
-                        .writeText(code)
-                        .then(() => showToast(`Copied Setup Code: ${code}`, 'success'))
-                        .catch(() => showToast(`Setup Code: ${code}`, 'info'));
-                    }
-                  }}
-                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition whitespace-nowrap"
-                >
-                  Copy Code
-                </button>
-              </div>
+          {editingStudent?.linkedExisting ? (
+            <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900">
+              <p className="font-bold">Shared Multi-Teacher Student ID</p>
+              <p className="text-[11px] text-sky-800 mt-0.5">
+                This student already exists under another teacher. Their Security Code stays
+                permanent and unchanged across all teachers.
+              </p>
             </div>
+          ) : (
+            editingStudent?.setupCode && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Permanent Security Code (Unchanged across logins &amp; resets)
+                </label>
+                <div className="flex space-x-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={editingStudent.setupCode}
+                    className="flex-1 px-3.5 py-2 border border-slate-200 rounded-xl font-mono font-bold uppercase bg-slate-100 text-slate-700 cursor-not-allowed focus:outline-none tabular-nums"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const code = editingStudent.setupCode || '';
+                      if (code && navigator.clipboard?.writeText) {
+                        navigator.clipboard
+                          .writeText(code)
+                          .then(() => showToast(`Copied Security Code: ${code}`, 'success'))
+                          .catch(() => showToast(`Security Code: ${code}`, 'info'));
+                      }
+                    }}
+                    className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition whitespace-nowrap"
+                  >
+                    Copy Code
+                  </button>
+                </div>
+              </div>
+            )
           )}
 
           <div>

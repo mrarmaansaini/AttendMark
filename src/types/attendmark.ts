@@ -54,6 +54,7 @@ export interface Student {
   rollNo: string;
   uniqueCode: string;
   setupCode?: string;
+  linkedExisting?: boolean;
   guardianName: string;
   guardianPhoneE164: string;
   whatsappConsent: boolean;
@@ -122,6 +123,7 @@ export interface ActiveMeetingSummary {
 
 export interface StudentPassPayload {
   type: 'attendmark_student_pass_v2';
+  passDocId?: string;
   workspaceCode?: string;
   exportedAt: number;
   teacher: {
@@ -193,7 +195,13 @@ export interface SyncPayload {
 
 export type AppSession =
   | { role: 'teacher'; teacherEmail: string; workspaceCode?: string }
-  | { role: 'student'; studentId: string; uniqueCode?: string; source: 'db' | 'pass' | 'cloud' };
+  | {
+      role: 'student';
+      studentId: string;
+      uniqueCode?: string;
+      workspaceCode?: string;
+      source: 'db' | 'pass' | 'cloud';
+    };
 
 export interface SavedTeacherAccount {
   key: string;
@@ -201,7 +209,31 @@ export interface SavedTeacherAccount {
   profile: TeacherProfile;
 }
 
+export interface StudentTeacherEnrollment {
+  passDocId: string;
+  workspaceCode: string;
+  student: Student;
+  cls: ClassRoom;
+  teacher: Partial<TeacherProfile>;
+  exams: Exam[];
+  marks: Array<{
+    examId: string;
+    studentId: string;
+    marksObtained: number;
+    rank?: number;
+    totalStudents?: number;
+  }>;
+  attendanceByDate: Record<string, AttendanceStatus>;
+  notices: Notice[];
+  overallRank: number;
+  totalStudents: number;
+  examRanksByExamId: Record<string, number>;
+  activeMeeting?: ActiveMeetingSummary | null;
+  exportedAt?: number;
+}
+
 export interface StudentPortalContext {
+  passDocId?: string;
   student: Student;
   cls: ClassRoom;
   teacher: Partial<TeacherProfile>;
@@ -220,6 +252,7 @@ export interface StudentPortalContext {
   examRanksByExamId: Record<string, number>;
   workspaceCode?: string;
   activeMeeting?: ActiveMeetingSummary | null;
+  teachers: StudentTeacherEnrollment[];
 }
 
 export interface SendQueueItem {

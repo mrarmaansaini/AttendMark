@@ -7,6 +7,7 @@ import {
   Student,
   StudentPassPayload,
   StudentPortalContext,
+  StudentTeacherEnrollment,
   SyncPayload
 } from '../types/attendmark';
 import {
@@ -20,6 +21,7 @@ import {
 export const STORAGE_KEY = 'attendmark_web_db_v1';
 export const TEACHERS_STORE_KEY = 'attendmark_teachers_v2';
 export const STUDENT_PASS_KEY = 'attendmark_student_pass_v2';
+export const STUDENT_PASSES_LIST_KEY = 'attendmark_student_passes_v3';
 export const SESSION_KEY = 'attendmark_session_v2';
 export const FIREBASE_PROJECT_KEY = 'attendmark_firebase_project_id';
 export const FIREBASE_API_KEY = 'attendmark_firebase_api_key';
@@ -91,13 +93,20 @@ export function ensureDbIntegrity(targetDb: unknown): { db: AttendMarkDb; mutate
       s.uniqueCode = generateUniqueStudentCode(usedCodes);
       mutated = true;
     }
-    const cleanSetup = typeof s.setupCode === 'string' ? s.setupCode.trim().toUpperCase() : '';
-    if (!/^[A-Z0-9]{4,12}$/.test(cleanSetup)) {
-      s.setupCode = generateStudentSetupCode();
-      mutated = true;
-    } else if (cleanSetup !== s.setupCode) {
-      s.setupCode = cleanSetup;
-      mutated = true;
+    if (s.linkedExisting) {
+      if (s.setupCode) {
+        s.setupCode = '';
+        mutated = true;
+      }
+    } else {
+      const cleanSetup = typeof s.setupCode === 'string' ? s.setupCode.trim().toUpperCase() : '';
+      if (!/^[A-Z0-9]{4,12}$/.test(cleanSetup)) {
+        s.setupCode = generateStudentSetupCode();
+        mutated = true;
+      } else if (cleanSetup !== s.setupCode) {
+        s.setupCode = cleanSetup;
+        mutated = true;
+      }
     }
   });
 
@@ -255,8 +264,96 @@ export function getStoredStudentPass(): StudentPassPayload | null {
   }
 }
 
+function normalizeEnrollmentKey(p: Pick<StudentPassPayload, 'passDocId' | 'workspaceCode' | 'teacher' | 'student'>): string {
+  const ws = String(p.workspaceCode || '').trim().toUpperCase();
+  if (ws) return `WS:${ws}`;
+  const docId = String(p.passDocId || '').trim().toUpperCase();
+  if (docId) return `DOC:${docId}`;
+  const tEmail = normalizeTeacherEmail(p.teacher?.email);
+  if (tEmail) return `MAIL:${tEmail}`;
+  return `STU:${String(p.student?.uniqueCode || '').trim().toUpperCase()}`;
+}
+
+export function getStoredStudentPasses(uniqueCode?: string): StudentPassPayload[] {
+  const targetCode = (uniqueCode || '').trim().toUpperCase();
+  const list: StudentPassPayload[] = [];
+  const seen = new Set<string>();
+
+  const pushIfValid = (item: StudentPassPayload | null | undefined) => {
+    if (!item || !item.student) return;
+    const itemCode = String(item.student.uniqueCode || '').trim().toUpperCase();
+    if (targetCode && itemCode !== targetCode) return;
+    const key = normalizeEnrollmentKey(item);
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push(item);
+  };
+
+  try {
+    const rawList = localStorage.getItem(STUDENT_PASSES_LIST_KEY);
+    if (rawList) {
+      const parsed = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        parsed.forEach((p) => pushIfValid(p as StudentPassPayload));
+      }
+    }
+  } catch {
+    // Ignore parse error
+  }
+
+  pushIfValid(getStoredStudentPass());
+  return list;
+}
+
+export function saveStoredStudentPasses(passes: StudentPassPayload[]): void {
+  const deduped: StudentPassPayload[] = [];
+  const seen = new Set<string>();
+  (passes || []).forEach((p) => {
+    if (!p || !p.student) return;
+    const key = normalizeEnrollmentKey(p);
+    if (seen.has(key)) return;
+    seen.add(key);
+    deduped.push(p);
+  });
+  localStorage.setItem(STUDENT_PASSES_LIST_KEY, JSON.stringify(deduped));
+  if (deduped.length > 0) {
+    localStorage.setItem(STUDENT_PASS_KEY, JSON.stringify(deduped[0]));
+  }
+}
+
+export function upsertStoredStudentPass(pass: StudentPassPayload): StudentPassPayload[] {
+  const cleanCode = String(pass.student?.uniqueCode || '').trim().toUpperCase();
+  const existing = cleanCode ? getStoredStudentPasses(cleanCode) : [];
+  const nextKey = normalizeEnrollmentKey(pass);
+  const filtered = existing.filter((p) => normalizeEnrollmentKey(p) !== nextKey);
+  const nextList = [pass, ...filtered];
+  saveStoredStudentPasses(nextList);
+  return nextList;
+}
+
+export function removeStoredStudentPassByDocId(passDocId: string): StudentPassPayload[] {
+  const cleanId = passDocId.trim().toUpperCase();
+  const existing = getStoredStudentPasses();
+  const nextList = existing.filter(
+    (p) => String(p.passDocId || p.student?.uniqueCode || '').trim().toUpperCase() !== cleanId
+  );
+  localStorage.setItem(STUDENT_PASSES_LIST_KEY, JSON.stringify(nextList));
+  if (nextList.length > 0) {
+    localStorage.setItem(STUDENT_PASS_KEY, JSON.stringify(nextList[0]));
+  } else {
+    localStorage.removeItem(STUDENT_PASS_KEY);
+  }
+  return nextList;
+}
+
 export function saveStoredStudentPass(pass: StudentPassPayload): void {
   localStorage.setItem(STUDENT_PASS_KEY, JSON.stringify(pass));
+  const existing = getStoredStudentPasses(pass.student?.uniqueCode);
+  const nextKey = normalizeEnrollmentKey(pass);
+  const merged = existing.some((p) => normalizeEnrollmentKey(p) === nextKey)
+    ? existing.map((p) => (normalizeEnrollmentKey(p) === nextKey ? pass : p))
+    : [...existing, pass];
+  localStorage.setItem(STUDENT_PASSES_LIST_KEY, JSON.stringify(merged));
 }
 
 export function getStoredFirebaseConfig(): { projectId: string; apiKey: string } {
@@ -496,6 +593,7 @@ export function buildStudentPassPayload(db: AttendMarkDb, student: Student): Stu
 
   return {
     type: 'attendmark_student_pass_v2',
+    workspaceCode: db.profile.workspaceCode || '',
     exportedAt: Date.now(),
     teacher: {
       fullName: db.profile.fullName || 'Class Teacher',
@@ -524,70 +622,63 @@ export function buildStudentPassPayload(db: AttendMarkDb, student: Student): Stu
   };
 }
 
-export function buildStudentPortalContext(
-  session: AppSession | null,
-  db: AttendMarkDb
-): StudentPortalContext | null {
-  if (!session || session.role !== 'student') return null;
+function passPayloadToEnrollment(pass: StudentPassPayload): StudentTeacherEnrollment {
+  const examRanksByExamId: Record<string, number> = {};
+  (pass.studentMarks || []).forEach((sm) => {
+    examRanksByExamId[sm.examId] = sm.rank || 1;
+  });
+  return {
+    passDocId: (pass.passDocId || pass.student.uniqueCode || '').trim().toUpperCase(),
+    workspaceCode: (pass.workspaceCode || '').trim().toUpperCase(),
+    student: {
+      ...pass.student,
+      whatsappConsent: true
+    },
+    cls: pass.classInfo || {
+      id: pass.student.classId,
+      name: 'Class',
+      section: 'A',
+      academicYear: '2024-2025'
+    },
+    teacher: pass.teacher || {
+      fullName: 'Class Teacher',
+      schoolName: 'AttendMark Academy',
+      designation: '',
+      phoneE164: ''
+    },
+    exams: pass.exams || [],
+    marks: (pass.studentMarks || []).map((sm) => ({
+      examId: sm.examId,
+      studentId: pass.student.id,
+      marksObtained: sm.marksObtained,
+      rank: sm.rank || 1,
+      totalStudents: pass.totalStudents || 1
+    })),
+    attendanceByDate: pass.studentAttendance || {},
+    notices: pass.notices || [],
+    overallRank: pass.overallRank || 1,
+    totalStudents: pass.totalStudents || 1,
+    examRanksByExamId,
+    activeMeeting: pass.activeMeeting ?? null,
+    exportedAt: pass.exportedAt
+  };
+}
 
-  if (session.source === 'pass' || session.source === 'cloud') {
-    const pass = getStoredStudentPass();
-    if (!pass || !pass.student) return null;
-    const examRanksByExamId: Record<string, number> = {};
-    (pass.studentMarks || []).forEach((sm) => {
-      examRanksByExamId[sm.examId] = sm.rank || 1;
-    });
-    return {
-      student: {
-        ...pass.student,
-        whatsappConsent: true
-      },
-      cls: pass.classInfo || {
-        id: pass.student.classId,
-        name: 'Class',
-        section: 'A',
-        academicYear: '2024-2025'
-      },
-      teacher: pass.teacher || {
-        fullName: 'Class Teacher',
-        schoolName: 'AttendMark Academy',
-        designation: '',
-        phoneE164: ''
-      },
-      exams: pass.exams || [],
-      marks: (pass.studentMarks || []).map((sm) => ({
-        examId: sm.examId,
-        studentId: pass.student.id,
-        marksObtained: sm.marksObtained,
-        rank: sm.rank || 1,
-        totalStudents: pass.totalStudents || 1
-      })),
-      attendanceByDate: pass.studentAttendance || {},
-      notices: pass.notices || [],
-      overallRank: pass.overallRank || 1,
-      totalStudents: pass.totalStudents || 1,
-      examRanksByExamId,
-      workspaceCode: pass.workspaceCode,
-      activeMeeting: pass.activeMeeting ?? null
-    };
-  }
-
-  const student = db.students.find((s) => s.id === session.studentId);
-  if (!student) return null;
-  const cls: ClassRoom = db.classes.find((c) => c.id === student.classId) || {
+function dbStudentToEnrollment(targetDb: AttendMarkDb, student: Student): StudentTeacherEnrollment {
+  const cls: ClassRoom = targetDb.classes.find((c) => c.id === student.classId) || {
     id: student.classId,
     name: 'Class',
     section: 'A',
     academicYear: '2024-2025'
   };
-  const classStudents = db.students.filter((s) => s.classId === cls.id);
-  const exams = db.exams.filter((e) => e.classId === cls.id);
-  const marks = db.marks.filter((m) => m.studentId === student.id);
+  const classStudents = targetDb.students.filter((s) => s.classId === cls.id);
+  const exams = targetDb.exams.filter((e) => e.classId === cls.id);
+  const marks = targetDb.marks.filter((m) => m.studentId === student.id);
 
   const examRanksByExamId: Record<string, number> = {};
   exams.forEach((ex) => {
     const map: Record<string, number> = {};
-    db.marks
+    targetDb.marks
       .filter((m) => m.examId === ex.id)
       .forEach((m) => {
         map[m.studentId] = m.marksObtained;
@@ -606,7 +697,7 @@ export function buildStudentPortalContext(
     .map((cs) => {
       let sum = 0;
       exams.forEach((ex) => {
-        const m = db.marks.find((mk) => mk.examId === ex.id && mk.studentId === cs.id);
+        const m = targetDb.marks.find((mk) => mk.examId === ex.id && mk.studentId === cs.id);
         sum += m ? Number(m.marksObtained) || 0 : 0;
       });
       return { id: cs.id, sum };
@@ -616,25 +707,92 @@ export function buildStudentPortalContext(
   const overallRank = Math.max(1, overallTotals.findIndex((o) => o.id === student.id) + 1);
 
   const attendanceByDate: Record<string, AttendanceStatus> = {};
-  Object.keys(db.attendance || {}).forEach((key) => {
-    if (key.endsWith(`_${cls.id}`) && db.attendance[key][student.id]) {
+  Object.keys(targetDb.attendance || {}).forEach((key) => {
+    if (key.endsWith(`_${cls.id}`) && targetDb.attendance[key][student.id]) {
       const dateIso = key.split('_')[0];
-      attendanceByDate[dateIso] = db.attendance[key][student.id];
+      attendanceByDate[dateIso] = targetDb.attendance[key][student.id];
     }
   });
 
-  const notices = (db.notices || []).filter((n) => !n.classId || n.classId === cls.id);
+  const notices = (targetDb.notices || []).filter((n) => !n.classId || n.classId === cls.id);
 
   return {
+    passDocId: (student.uniqueCode || '').trim().toUpperCase(),
+    workspaceCode: (targetDb.profile.workspaceCode || '').trim().toUpperCase(),
     student,
     cls,
-    teacher: db.profile,
+    teacher: targetDb.profile,
     exams,
     marks,
     attendanceByDate,
     notices,
     overallRank,
     totalStudents: Math.max(1, classStudents.length),
-    examRanksByExamId
+    examRanksByExamId,
+    activeMeeting: null
+  };
+}
+
+export function buildStudentPortalContext(
+  session: AppSession | null,
+  db: AttendMarkDb,
+  savedAccounts: SavedTeacherAccount[] = []
+): StudentPortalContext | null {
+  if (!session || session.role !== 'student') return null;
+
+  const cleanCode = (session.uniqueCode || '').trim().toUpperCase();
+  const enrollments: StudentTeacherEnrollment[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushEnrollment = (enr: StudentTeacherEnrollment) => {
+    const wsKey = (enr.workspaceCode || '').trim().toUpperCase();
+    const emailKey = normalizeTeacherEmail(enr.teacher?.email);
+    const dedupeKey = wsKey ? `WS:${wsKey}` : emailKey ? `MAIL:${emailKey}` : `DOC:${enr.passDocId}`;
+    if (seenKeys.has(dedupeKey)) return;
+    seenKeys.add(dedupeKey);
+    enrollments.push(enr);
+  };
+
+  if (session.source === 'pass' || session.source === 'cloud') {
+    const passes = getStoredStudentPasses(cleanCode || undefined);
+    passes.forEach((p) => pushEnrollment(passPayloadToEnrollment(p)));
+  }
+
+  // Merge any local saved teacher accounts containing this student (works offline / same browser)
+  const localSources: AttendMarkDb[] = [db, ...savedAccounts.map((a) => a.data)];
+  localSources.forEach((srcDb) => {
+    const stu = (srcDb.students || []).find(
+      (s) =>
+        (cleanCode && (s.uniqueCode || '').trim().toUpperCase() === cleanCode) ||
+        (session.source === 'db' && s.id === session.studentId)
+    );
+    if (stu) {
+      pushEnrollment(dbStudentToEnrollment(srcDb, stu));
+    }
+  });
+
+  if (enrollments.length === 0) return null;
+
+  const targetWs = (session.workspaceCode || '').trim().toUpperCase();
+  const selected =
+    (targetWs &&
+      enrollments.find((e) => e.workspaceCode === targetWs || e.passDocId === targetWs)) ||
+    enrollments[0];
+
+  return {
+    passDocId: selected.passDocId,
+    student: selected.student,
+    cls: selected.cls,
+    teacher: selected.teacher,
+    exams: selected.exams,
+    marks: selected.marks,
+    attendanceByDate: selected.attendanceByDate,
+    notices: selected.notices,
+    overallRank: selected.overallRank,
+    totalStudents: selected.totalStudents,
+    examRanksByExamId: selected.examRanksByExamId,
+    workspaceCode: selected.workspaceCode,
+    activeMeeting: selected.activeMeeting ?? null,
+    teachers: enrollments
   };
 }

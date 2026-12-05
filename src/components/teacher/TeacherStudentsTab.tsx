@@ -29,7 +29,6 @@ interface TeacherStudentsTabProps {
   securityMap: Record<string, StudentSecuritySummary>;
   securityLoading: boolean;
   onRefreshSecurity: () => void;
-  onRegenerateSetupCode: (student: Student) => void;
   onResetStudentSecurity: (student: Student) => void;
   onReleaseDeviceLock: (student: Student) => void;
   onOpenAddStudent: () => void;
@@ -46,7 +45,6 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
   securityMap,
   securityLoading,
   onRefreshSecurity,
-  onRegenerateSetupCode,
   onResetStudentSecurity,
   onReleaseDeviceLock,
   onOpenAddStudent,
@@ -77,7 +75,7 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
 
   const handleExportRosterCsv = () => {
     let csv =
-      'Roll No,Student Name,Unique Access No,One-Time Setup Code,Guardian Name,Guardian Phone,WhatsApp Consent,Notes,Class\n';
+      'Roll No,Student Name,Unique Access No,Permanent Security Code,Guardian Name,Guardian Phone,WhatsApp Consent,Notes,Class\n';
     students.forEach((s) => {
       csv += `"${s.rollNo}","${s.name}","${s.uniqueCode || ''}","${s.setupCode || ''}","${
         s.guardianName
@@ -121,12 +119,12 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
     const cls = db.classes.find((c) => c.id === student.classId) || activeClass;
     const portalUrl = typeof window !== 'undefined' ? window.location.origin : '';
     const setupLine =
-      !sec?.activated && student.setupCode
-        ? `Roll No: ${student.rollNo}\nOne-Time Setup Code: ${student.setupCode}\n`
+      !sLineMissing(student) && !sec?.activated && student.setupCode
+        ? `Roll No: ${student.rollNo}\nPermanent Security Code: ${student.setupCode}\n`
         : '';
     const stepText =
-      !sec?.activated && student.setupCode
-        ? 'Open AttendMark -> Student Mode, enter your ID, verify with your Roll No + Setup Code, and set your Passkey or Password.'
+      !student.linkedExisting && !sec?.activated && student.setupCode
+        ? 'Open AttendMark -> Student Mode, enter your ID, verify with your Roll No + Security Code, and set your Passkey or Password.'
         : 'Open AttendMark -> Student Mode, enter your ID, and unlock with your registered Passkey or Password.';
 
     const shareText = `AttendMark v3.0 Student Access\nStudent: ${student.name} (Roll ${
@@ -157,6 +155,8 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
     }
   };
 
+  const sLineMissing = (student: Student) => Boolean(student.linkedExisting);
+
   const handleShareCodeWhatsApp = (student: Student) => {
     if (!student.guardianPhoneE164) {
       showToast('Guardian phone number is missing for this student', 'error');
@@ -166,9 +166,9 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
     const sec = securityMap[code];
     const cls = db.classes.find((c) => c.id === student.classId) || activeClass;
     const setupBlock =
-      !sec?.activated && student.setupCode
-        ? `\nOne-Time Setup Code: *${student.setupCode}*\n_(Verify with Roll No ${student.rollNo} + this Setup Code on first login to bind your Passkey or Password.)_`
-        : `\n_(Unlock using your registered Passkey or Password.)_`;
+      !student.linkedExisting && !sec?.activated && student.setupCode
+        ? `\nPermanent Security Code: *${student.setupCode}*\n_(Verify with Roll No ${student.rollNo} + this Security Code on first login to bind your Passkey or Password.)_`
+        : `\n_(Sign in using your existing AttendMark Student ID and Passkey / Password.)_`;
 
     const msg = `Hello ${
       student.guardianName || 'Guardian'
@@ -203,10 +203,10 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
             disabled={securityLoading}
             onClick={onRefreshSecurity}
             className="px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 rounded-xl transition flex items-center space-x-1.5 whitespace-nowrap"
-            title="Sync student setup codes and refresh device locks"
+            title="Refresh student verification status and device locks from cloud"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${securityLoading ? 'animate-spin' : ''}`} />
-            <span>Refresh Codes &amp; Locks</span>
+            <span>Refresh Security Status</span>
           </button>
 
           <button
@@ -310,42 +310,63 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
                           </button>
                         </div>
 
-                        {isActivated ? (
+                        {s.linkedExisting ? (
                           <p className="text-[11px] text-slate-500 leading-snug">
-                            <span className="font-semibold text-emerald-700">Verified</span>
-                            {` · ${sec.lastMethodLabel}`}
-                            {sec.isCooldownLocked && (
-                              <span className="text-rose-600 font-semibold"> · Cooldown Locked</span>
+                            <span className="font-semibold text-sky-700">Linked Multi-Teacher ID</span>
+                            {isActivated ? (
+                              <span className="font-semibold text-emerald-700">{` · Verified (${sec.lastMethodLabel})`}</span>
+                            ) : (
+                              <span> · Awaiting Primary Setup</span>
                             )}
                             {activeDevice && (
                               <span className="text-amber-700 font-medium">{` · Active: ${activeDevice}`}</span>
                             )}
                           </p>
+                        ) : isActivated ? (
+                          <div className="space-y-0.5">
+                            <p className="text-[11px] text-slate-500 leading-snug">
+                              <span className="font-semibold text-emerald-700">Verified</span>
+                              {` · ${sec.lastMethodLabel}`}
+                              {sec.isCooldownLocked && (
+                                <span className="text-rose-600 font-semibold"> · Cooldown Locked</span>
+                              )}
+                              {activeDevice && (
+                                <span className="text-amber-700 font-medium">{` · Active: ${activeDevice}`}</span>
+                              )}
+                            </p>
+                            {s.setupCode && (
+                              <div className="flex items-center space-x-1.5 text-[11px] text-slate-400">
+                                <span>Security Code:</span>
+                                <span className="font-mono font-bold text-slate-600 tabular-nums">
+                                  {s.setupCode}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyValue(s.setupCode || '', 'Security Code')}
+                                  className="text-indigo-600 hover:underline font-semibold"
+                                  title="Copy Permanent Security Code"
+                                >
+                                  Copy
+                                </button>
+                              </div>
+                            )}
+                          </div>
                         ) : (
                           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
-                            <span>Unclaimed &middot; Setup</span>
+                            <span>Unclaimed · Security Code</span>
                             <span className="font-mono font-bold text-indigo-700 tabular-nums">
                               {s.setupCode || '-'}
                             </span>
                             {s.setupCode && (
                               <button
                                 type="button"
-                                onClick={() => handleCopyValue(s.setupCode || '', 'Setup Code')}
+                                onClick={() => handleCopyValue(s.setupCode || '', 'Security Code')}
                                 className="text-indigo-600 hover:underline font-semibold"
-                                title="Copy One-Time Setup Code"
+                                title="Copy Permanent Security Code"
                               >
                                 Copy
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={() => onRegenerateSetupCode(s)}
-                              className="inline-flex items-center space-x-1 text-amber-700 hover:underline font-semibold"
-                              title="Generate & sync a fresh One-Time Setup Code"
-                            >
-                              <RefreshCw className="w-3 h-3" />
-                              <span>New Code</span>
-                            </button>
                           </div>
                         )}
                       </td>
@@ -374,15 +395,17 @@ export const TeacherStudentsTab: React.FC<TeacherStudentsTabProps> = ({
                       <td className="py-3 px-4 text-xs text-slate-500">{s.notes || '-'}</td>
                       <td className="py-3 px-4 text-right">
                         <div className="inline-flex items-center space-x-1">
-                          <button
-                            type="button"
-                            onClick={() => onResetStudentSecurity(s)}
-                            className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-lg transition"
-                            title="Reset Login & Issue New Setup Code"
-                            aria-label={`Reset login for ${s.name}`}
-                          >
-                            <KeyRound className="w-4 h-4" />
-                          </button>
+                          {!s.linkedExisting && (
+                            <button
+                              type="button"
+                              onClick={() => onResetStudentSecurity(s)}
+                              className="p-1.5 text-amber-600 hover:bg-amber-50 rounded-lg transition"
+                              title="Unlock / Reset Student Login (Security Code stays unchanged)"
+                              aria-label={`Unlock and reset login for ${s.name}`}
+                            >
+                              <KeyRound className="w-4 h-4" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onReleaseDeviceLock(s)}

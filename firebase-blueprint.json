@@ -192,8 +192,8 @@
         "uniqueCode": {
           "type": "string",
           "maxLength": 24,
-          "pattern": "^AM-[A-Z0-9]{4,16}$",
-          "description": "Student Unique Access Number."
+          "pattern": "^AM-[A-Z0-9]{4,21}$",
+          "description": "Student Unique Access Number (or multi-teacher slot ID)."
         },
         "revoked": {
           "type": "boolean",

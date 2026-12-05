@@ -50,12 +50,14 @@ import {
   connectCloudWorkspace,
   fetchStudentSecurityMapForTeacher,
   formatCloudErrorMessage,
+  inspectStudentIdInCloud,
   pushWorkspaceToCloud,
   releaseStudentDeviceLockByTeacher,
   resetStudentAuthByTeacher,
   StudentSecuritySummary,
   subscribeWorkspace
 } from '../../utils/cloudSync';
+import { loadTeachersStore } from '../../utils/storage';
 import { endLiveMeeting } from '../../utils/liveMeetingSync';
 import { LiveClassroomRoom } from '../live/LiveClassroomRoom';
 import { PWAInstallButton } from '../PWAInstallButton';
@@ -582,7 +584,42 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     });
   };
 
-  const handleSaveStudent = (data: {
+  const checkExistingStudentAcrossTeachers = async (
+    cleanCode: string
+  ): Promise<{ isLinkedExisting: boolean; ownerTeacherName?: string }> => {
+    const myWs = (db.profile.workspaceCode || '').trim().toUpperCase();
+    const myEmail = normalizeTeacherEmail(db.profile.email);
+    const store = loadTeachersStore();
+    for (const [key, acc] of Object.entries(store)) {
+      if (normalizeTeacherEmail(key) === myEmail) continue;
+      if (myWs && (acc.profile?.workspaceCode || '').trim().toUpperCase() === myWs) continue;
+      const found = (acc.students || []).find(
+        (s) => (s.uniqueCode || '').trim().toUpperCase() === cleanCode
+      );
+      if (found) {
+        return {
+          isLinkedExisting: true,
+          ownerTeacherName: acc.profile?.fullName || 'another teacher'
+        };
+      }
+    }
+
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      const cloudInfo = await inspectStudentIdInCloud(cleanCode, db.profile.workspaceCode).catch(
+        () => null
+      );
+      if (cloudInfo && cloudInfo.existsInCloud && cloudInfo.ownedByOtherWorkspace) {
+        return {
+          isLinkedExisting: true,
+          ownerTeacherName: cloudInfo.ownerTeacherName
+        };
+      }
+    }
+
+    return { isLinkedExisting: false };
+  };
+
+  const handleSaveStudent = async (data: {
     id?: string;
     name: string;
     rollNo: string;
@@ -610,7 +647,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
                 name: data.name,
                 rollNo: data.rollNo,
                 uniqueCode: immutableCode,
-                setupCode: s.setupCode || generateStudentSetupCode(),
+                setupCode: s.linkedExisting ? '' : s.setupCode || generateStudentSetupCode(),
                 guardianName: data.guardianName,
                 guardianPhoneE164: data.guardianPhoneE164,
                 whatsappConsent: data.whatsappConsent,
@@ -621,14 +658,17 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
       }));
       showToast(`Student "${data.name}" updated`, 'success');
     } else {
-      const newSetupCode = generateStudentSetupCode();
+      const cleanCode = data.uniqueCode.trim().toUpperCase();
+      const crossInfo = await checkExistingStudentAcrossTeachers(cleanCode);
+      const newSetupCode = crossInfo.isLinkedExisting ? '' : generateStudentSetupCode();
       const newStudent: Student = {
         id: 'stu_' + Date.now(),
         classId: activeClass.id,
         name: data.name,
         rollNo: data.rollNo,
-        uniqueCode: data.uniqueCode,
+        uniqueCode: cleanCode,
         setupCode: newSetupCode,
+        linkedExisting: crossInfo.isLinkedExisting || undefined,
         guardianName: data.guardianName,
         guardianPhoneE164: data.guardianPhoneE164,
         whatsappConsent: data.whatsappConsent,
@@ -638,10 +678,19 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         ...prev,
         students: [...prev.students, newStudent]
       }));
-      showToast(
-        `Student "${data.name}" added! ID: ${data.uniqueCode} · Setup Code: ${newSetupCode}`,
-        'success'
-      );
+      if (crossInfo.isLinkedExisting) {
+        showToast(
+          `Linked existing ID ${cleanCode} (${data.name})${
+            crossInfo.ownerTeacherName ? ` · Shared with ${crossInfo.ownerTeacherName}` : ''
+          }. Security Code stays unchanged!`,
+          'success'
+        );
+      } else {
+        showToast(
+          `Student "${data.name}" added! ID: ${cleanCode} · Permanent Security Code: ${newSetupCode}`,
+          'success'
+        );
+      }
     }
   };
 
@@ -663,36 +712,53 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     });
   };
 
-  const handleImportCsvStudents = (parsed: ParsedCsvStudent[]) => {
+  const handleImportCsvStudents = async (parsed: ParsedCsvStudent[]) => {
     if (!activeClass) {
       showToast('Create a class first before importing students', 'error');
       return;
     }
     const used = new Set(existingUniqueCodes);
-    const added: Student[] = parsed.map((row, idx) => {
-      const code =
-        row.uniqueCode && !used.has(row.uniqueCode)
-          ? row.uniqueCode
-          : generateUniqueStudentCode(used);
+    const added: Student[] = [];
+    let linkedCount = 0;
+
+    for (let idx = 0; idx < parsed.length; idx++) {
+      const row = parsed[idx];
+      const hasSuppliedCode = Boolean(row.uniqueCode && !used.has(row.uniqueCode));
+      const code = hasSuppliedCode ? row.uniqueCode : generateUniqueStudentCode(used);
       used.add(code);
-      return {
+
+      let isLinkedExisting = false;
+      if (hasSuppliedCode) {
+        const crossInfo = await checkExistingStudentAcrossTeachers(code);
+        isLinkedExisting = crossInfo.isLinkedExisting;
+        if (isLinkedExisting) linkedCount++;
+      }
+
+      added.push({
         id: `stu_${Date.now()}_${idx}`,
         classId: activeClass.id,
         name: row.name,
         rollNo: row.rollNo,
         uniqueCode: code,
-        setupCode: generateStudentSetupCode(),
+        setupCode: isLinkedExisting ? '' : generateStudentSetupCode(),
+        linkedExisting: isLinkedExisting || undefined,
         guardianName: row.guardianName,
         guardianPhoneE164: row.guardianPhone,
         whatsappConsent: true,
         notes: row.notes
-      };
-    });
+      });
+    }
+
     mutateDb((prev) => ({
       ...prev,
       students: [...prev.students, ...added]
     }));
-    showToast(`Successfully imported ${added.length} students with unique Setup Codes!`, 'success');
+    showToast(
+      linkedCount > 0
+        ? `Imported ${added.length} students (${linkedCount} linked to existing multi-teacher IDs).`
+        : `Successfully imported ${added.length} students with permanent Security Codes!`,
+      'success'
+    );
   };
 
   const refreshSecurityMap = useCallback(
@@ -718,8 +784,8 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         if (manualRefresh) {
           showToast(
             rulesPending
-              ? 'Setup codes synced to cloud. Publish Firestore rules in Firebase Console for cross-device lock status.'
-              : 'Security status and setup codes refreshed from cloud.',
+              ? 'Records synced to cloud. Publish Firestore rules for live device lock status.'
+              : 'Student security status and device locks refreshed from cloud.',
             'success'
           );
         }
@@ -740,29 +806,44 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     }
   }, [activeTab, classStudents, refreshSecurityMap]);
 
-  const applyNewSetupCodeForStudent = async (student: Student, messagePrefix: string) => {
+  const unlockStudentLoginKeepCode = async (student: Student) => {
     const cleanCode = (student.uniqueCode || '').trim().toUpperCase();
     if (!cleanCode) return;
-    const newSetupCode = generateStudentSetupCode();
-    const updatedStudent: Student = { ...student, setupCode: newSetupCode };
-    const updatedDb: AttendMarkDb = {
-      ...db,
-      students: db.students.map((s) => (s.id === student.id ? updatedStudent : s))
-    };
+    if (student.linkedExisting) {
+      showToast(
+        'This student belongs to another teacher’s primary roster. Only their primary teacher can reset login credentials.',
+        'warning'
+      );
+      return;
+    }
 
-    mutateDb((prev) => ({
-      ...prev,
-      students: prev.students.map((s) =>
-        s.id === student.id ? { ...s, setupCode: newSetupCode } : s
-      )
-    }));
+    // Never mutate an existing Security Code; only initialize if empty on a legacy record
+    const permanentSetupCode = (student.setupCode || generateStudentSetupCode()).trim().toUpperCase();
+    const updatedStudent: Student = student.setupCode
+      ? student
+      : { ...student, setupCode: permanentSetupCode };
+    const updatedDb: AttendMarkDb = student.setupCode
+      ? db
+      : {
+          ...db,
+          students: db.students.map((s) => (s.id === student.id ? updatedStudent : s))
+        };
+
+    if (!student.setupCode) {
+      mutateDb((prev) => ({
+        ...prev,
+        students: prev.students.map((s) =>
+          s.id === student.id ? { ...s, setupCode: permanentSetupCode } : s
+        )
+      }));
+    }
 
     setSecurityMap((prev) => ({
       ...prev,
       [cleanCode]: {
         activated: false,
         authMethod: 'none',
-        lastMethodLabel: 'Unclaimed (Refreshed)',
+        lastMethodLabel: 'Unclaimed (Unlocked)',
         isCooldownLocked: false,
         lockUntil: 0,
         activeDeviceLabel: null
@@ -770,30 +851,36 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     }));
 
     try {
-      await resetStudentAuthByTeacher(updatedDb, updatedStudent, newSetupCode);
+      await resetStudentAuthByTeacher(updatedDb, updatedStudent, permanentSetupCode);
       if (updatedDb.profile.workspaceCode) {
         await pushWorkspaceToCloud(updatedDb, { skipStudentPasses: true }).catch(() => {});
       }
-      showToast(`${messagePrefix} ${student.name}: ${newSetupCode}`, 'success');
+      showToast(
+        `Login unlocked for ${student.name}. Permanent Security Code remains ${permanentSetupCode}.`,
+        'success'
+      );
     } catch (err) {
       showToast(formatCloudErrorMessage(err), 'error');
     }
   };
 
-  const handleRegenerateSetupCode = (student: Student) => {
-    void applyNewSetupCodeForStudent(student, 'New Setup Code for');
-  };
-
   const handleResetStudentSecurity = (student: Student) => {
     const cleanCode = (student.uniqueCode || '').trim().toUpperCase();
     if (!cleanCode) return;
+    if (student.linkedExisting) {
+      showToast(
+        'Only this student’s primary teacher can unlock or reset their login credentials.',
+        'warning'
+      );
+      return;
+    }
     setConfirmState({
-      title: `Reset ${student.name}'s Login?`,
-      message: `This will clear ${student.name}'s existing Passkey / Password, sign out any active device lock for ${cleanCode}, and issue a new One-Time Setup Code.`,
-      confirmLabel: 'Reset Login & Issue New Code',
+      title: `Unlock & Reset ${student.name}'s Login?`,
+      message: `This will clear ${student.name}'s Passkey / Password and release any active device lock for ${cleanCode}. Their permanent Security Code (${student.setupCode || 'unchanged'}) will NOT change.`,
+      confirmLabel: 'Unlock & Reset Login',
       onConfirm: () => {
         setConfirmState(null);
-        void applyNewSetupCodeForStudent(student, 'Login reset. New Setup Code for');
+        void unlockStudentLoginKeepCode(student);
       }
     });
   };
@@ -1243,7 +1330,6 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
               securityMap={securityMap}
               securityLoading={securityLoading}
               onRefreshSecurity={() => void refreshSecurityMap(classStudents, true)}
-              onRegenerateSetupCode={handleRegenerateSetupCode}
               onResetStudentSecurity={handleResetStudentSecurity}
               onReleaseDeviceLock={(s) => void handleReleaseStudentDeviceLock(s)}
               onOpenAddStudent={() => {
@@ -1338,7 +1424,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         editingStudent={editingStudent}
         existingCodes={existingUniqueCodes}
         onClose={() => setShowStudentModal(false)}
-        onSave={handleSaveStudent}
+        onSave={(data) => void handleSaveStudent(data)}
         showToast={showToast}
       />
 
@@ -1351,7 +1437,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
       <CsvImportModal
         open={showImportCsv}
         onClose={() => setShowImportCsv(false)}
-        onImport={handleImportCsvStudents}
+        onImport={(rows) => void handleImportCsvStudents(rows)}
         showToast={showToast}
       />
 

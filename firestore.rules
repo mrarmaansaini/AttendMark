@@ -534,6 +534,30 @@ service cloud.firestore {
               'updatedAt'
             ])
           )
+          || (
+            existing().activated
+            && incoming().activated
+            && existing().lockUntil <= request.time.toMillis()
+            && incoming().setupCodeHash == existing().setupCodeHash
+            && incoming().failedAttempts == 0
+            && incoming().lockUntil == 0
+            && incoming().authMethod in ['passkey', 'device_key', 'password', 'hybrid']
+            && (existing().pinHash == '' || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash))
+            && exists(/databases/$(database)/documents/deviceSessions/$(('STU_' + uniqueCode)))
+            && get(/databases/$(database)/documents/deviceSessions/$(('STU_' + uniqueCode))).data.active == true
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'authMethod',
+              'pinHash',
+              'webAuthnCredentialId',
+              'webAuthnPublicKey',
+              'deviceKeyPublicKey',
+              'failedAttempts',
+              'lockUntil',
+              'lastMethodLabel',
+              'pinAuthProof',
+              'updatedAt'
+            ])
+          )
         );
 
       allow delete: if false;

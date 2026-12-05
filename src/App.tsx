@@ -26,7 +26,7 @@ import {
   claimDeviceSession,
   connectCloudWorkspace,
   deleteCloudWorkspace,
-  fetchStudentPassFromCloud,
+  fetchAllStudentPassesFromCloud,
   formatCloudErrorMessage,
   registerCloudWorkspace,
   releaseDeviceSession,
@@ -40,7 +40,7 @@ import {
   ensureDbIntegrity,
   getAllTeacherAccounts,
   getSession,
-  getStoredStudentPass,
+  getStoredStudentPasses,
   loadDatabase,
   loadTeachersStore,
   purgeAccountsWithoutEmail,
@@ -336,26 +336,33 @@ export function App() {
         return 'Please enter your Unique Student ID.';
       }
 
-      // 1. Try live cloud lookup & single-device claim by Unique Student ID first
+      // 1. Try live cloud lookup (all teachers linked to this Unique Student ID) & single-device claim
       try {
-        const cloudRes = await fetchStudentPassFromCloud(cleanCode);
+        const cloudRes = await fetchAllStudentPassesFromCloud(cleanCode);
         if (cloudRes.status === 'revoked') {
           return 'This Unique Student ID has been deactivated by your teacher.';
         }
         if (cloudRes.status === 'found') {
+          const primary = cloudRes.primaryPass || cloudRes.passes[0];
           await claimDeviceSession({
             accountType: 'student',
             identifier: cleanCode,
-            workspaceCode: cloudRes.pass.workspaceCode || ''
+            workspaceCode: primary.workspaceCode || ''
           });
           setPassVersion((v) => v + 1);
           setSessionState({
             role: 'student',
-            studentId: cloudRes.pass.student.id,
+            studentId: primary.student.id,
             uniqueCode: cleanCode,
+            workspaceCode: primary.workspaceCode || '',
             source: 'cloud'
           });
-          showToast(`Welcome, ${cloudRes.pass.student.name}!`, 'success');
+          showToast(
+            cloudRes.passes.length > 1
+              ? `Welcome, ${primary.student.name}! (${cloudRes.passes.length} teachers connected)`
+              : `Welcome, ${primary.student.name}!`,
+            'success'
+          );
           return null;
         }
       } catch (err) {
@@ -365,20 +372,23 @@ export function App() {
         // Offline or network error — fall back cleanly to local caches below
       }
 
-      // 2. Check imported / cached Student Pass
-      const pass = getStoredStudentPass();
-      if (
-        pass &&
-        pass.student &&
-        (pass.student.uniqueCode || '').trim().toUpperCase() === cleanCode
-      ) {
+      // 2. Check imported / cached Student Passes (supports multiple teachers offline)
+      const cachedPasses = getStoredStudentPasses(cleanCode);
+      if (cachedPasses.length > 0) {
+        const firstPass = cachedPasses[0];
         setSessionState({
           role: 'student',
-          studentId: pass.student.id,
+          studentId: firstPass.student.id,
           uniqueCode: cleanCode,
+          workspaceCode: firstPass.workspaceCode || '',
           source: 'pass'
         });
-        showToast(`Welcome, ${pass.student.name}! (Offline Cache)`, 'success');
+        showToast(
+          cachedPasses.length > 1
+            ? `Welcome, ${firstPass.student.name}! (${cachedPasses.length} teachers offline cache)`
+            : `Welcome, ${firstPass.student.name}! (Offline Cache)`,
+          'success'
+        );
         return null;
       }
 
@@ -391,6 +401,7 @@ export function App() {
           role: 'student',
           studentId: activeStudent.id,
           uniqueCode: cleanCode,
+          workspaceCode: db.profile.workspaceCode || '',
           source: 'db'
         });
         showToast(`Welcome, ${activeStudent.name}!`, 'success');
@@ -408,6 +419,7 @@ export function App() {
             role: 'student',
             studentId: found.id,
             uniqueCode: cleanCode,
+            workspaceCode: acc.profile.workspaceCode || '',
             source: 'db'
           });
           showToast(`Welcome, ${found.name}!`, 'success');
@@ -417,7 +429,7 @@ export function App() {
 
       return 'No student account found for that Unique ID. Verify the ID with your teacher and try again.';
     },
-    [db.students, savedAccounts, showToast]
+    [db.profile.workspaceCode, db.students, savedAccounts, showToast]
   );
 
   const handleDbUpdatedFromImport = useCallback((nextDb: AttendMarkDb) => {
@@ -488,8 +500,14 @@ export function App() {
 
   const studentContext = useMemo(() => {
     void passVersion;
-    return buildStudentPortalContext(session, db);
-  }, [session, db, passVersion]);
+    return buildStudentPortalContext(session, db, savedAccounts);
+  }, [session, db, savedAccounts, passVersion]);
+
+  const handleSwitchStudentTeacher = useCallback((workspaceCode: string) => {
+    setSessionState((prev) =>
+      prev && prev.role === 'student' ? { ...prev, workspaceCode } : prev
+    );
+  }, []);
 
   const isTeacherActive =
     session?.role === 'teacher' &&
@@ -534,6 +552,7 @@ export function App() {
             ctx={studentContext}
             onUpdateDb={handleDbUpdatedFromImport}
             onRefreshPass={() => setPassVersion((v) => v + 1)}
+            onSwitchTeacher={handleSwitchStudentTeacher}
             onLogout={handleLogout}
             onOpenReportCard={setReportCard}
             showToast={showToast}

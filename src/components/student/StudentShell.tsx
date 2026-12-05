@@ -9,7 +9,10 @@ import {
   CloudOff,
   Copy,
   FileUp,
+  Fingerprint,
+  KeyRound,
   LayoutDashboard,
+  Lock,
   LogOut,
   Megaphone,
   Printer,
@@ -24,6 +27,8 @@ import {
   AttendMarkDb,
   LiveMeetingDoc,
   ReportCardData,
+  StudentAuthDoc,
+  StudentAuthMethod,
   StudentPassPayload,
   StudentPortalContext,
   StudentTab,
@@ -32,10 +37,18 @@ import {
 } from '../../types/attendmark';
 import { getGrade, isValidTeacherEmail } from '../../utils/attendmarkHelpers';
 import {
-  fetchStudentPassFromCloud,
+  changeStudentAuthLock,
+  fetchAllStudentPassesFromCloud,
   formatCloudErrorMessage,
-  subscribeStudentPass
+  getStudentLockSummary,
+  subscribeStudentPass,
+  verifyAndActivateStudent
 } from '../../utils/cloudSync';
+import {
+  formatRemainingCooldown,
+  hasLocalStudentDeviceKey,
+  registerStudentDeviceCredential
+} from '../../utils/studentSecurity';
 import { fetchMeetingDoc } from '../../utils/liveMeetingSync';
 import { LiveClassroomRoom } from '../live/LiveClassroomRoom';
 import { saveStoredStudentPass } from '../../utils/storage';
@@ -45,6 +58,7 @@ interface StudentShellProps {
   ctx: StudentPortalContext;
   onUpdateDb: (nextDb: AttendMarkDb) => void;
   onRefreshPass: () => void;
+  onSwitchTeacher: (workspaceCode: string) => void;
   onLogout: () => void;
   onOpenReportCard: (report: ReportCardData) => void;
   showToast: (message: string, type?: ToastType) => void;
@@ -69,6 +83,7 @@ export const StudentShell: React.FC<StudentShellProps> = ({
   ctx,
   onUpdateDb,
   onRefreshPass,
+  onSwitchTeacher,
   onLogout,
   onOpenReportCard,
   showToast
@@ -84,30 +99,142 @@ export const StudentShell: React.FC<StudentShellProps> = ({
     typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'synced'
   );
 
-  // Live Firestore subscription for this student's Unique ID
+  // Student self-service ID Lock state
+  const [lockDoc, setLockDoc] = useState<StudentAuthDoc | null>(null);
+  const [lockLoading, setLockLoading] = useState(false);
+  const [showLockEditor, setShowLockEditor] = useState(false);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [lockError, setLockError] = useState('');
+  const [verifyMode, setVerifyMode] = useState<'device' | 'password'>('device');
+  const [currentPinInput, setCurrentPinInput] = useState('');
+  const [actRollInput, setActRollInput] = useState('');
+  const [actSetupCodeInput, setActSetupCodeInput] = useState('');
+  const [targetLockChoice, setTargetLockChoice] = useState<'hybrid' | 'passkey' | 'password'>('hybrid');
+  const [newLockPin, setNewLockPin] = useState('');
+  const [confirmLockPin, setConfirmLockPin] = useState('');
+  const [cooldownTick, setCooldownTick] = useState(Date.now());
+
+  const teacherDocIdsKey = useMemo(
+    () =>
+      ctx.teachers
+        .map((t) => t.passDocId)
+        .filter(Boolean)
+        .join('|'),
+    [ctx.teachers]
+  );
+
+  // Discover any newly linked teachers on mount and subscribe live to all teacher passes for this Unique ID
   useEffect(() => {
     const code = (ctx.student.uniqueCode || '').trim().toUpperCase();
     if (!code) return;
 
-    const unsub = subscribeStudentPass(
-      code,
-      () => {
-        onRefreshPass();
-      },
-      () => {
-        showToast(
-          'Your Unique Student ID has been deactivated or updated by your teacher.',
-          'warning'
-        );
-        onLogout();
-      },
-      (status) => setSyncStatus(status)
+    let cancelled = false;
+
+    void fetchAllStudentPassesFromCloud(code)
+      .then((res) => {
+        if (!cancelled && res.status === 'found') {
+          onRefreshPass();
+        }
+      })
+      .catch(() => {});
+
+    const docIds = teacherDocIdsKey
+      ? Array.from(new Set(teacherDocIdsKey.split('|').filter(Boolean)))
+      : [code];
+
+    const unsubs = docIds.map((docId) =>
+      subscribeStudentPass(
+        docId,
+        () => {
+          onRefreshPass();
+        },
+        () => {
+          void fetchAllStudentPassesFromCloud(code)
+            .then((res) => {
+              if (cancelled) return;
+              if (res.status === 'found') {
+                onRefreshPass();
+                const stillActive = res.passes.some(
+                  (p) => p.workspaceCode === ctx.workspaceCode
+                );
+                if (!stillActive && res.passes[0]?.workspaceCode) {
+                  onSwitchTeacher(res.passes[0].workspaceCode);
+                }
+                showToast('One linked class was removed; your other teacher records remain active.', 'info');
+              } else {
+                showToast(
+                  'Your Unique Student ID has been deactivated or updated by your teacher.',
+                  'warning'
+                );
+                onLogout();
+              }
+            })
+            .catch(() => {
+              onRefreshPass();
+            });
+        },
+        (status) => setSyncStatus(status)
+      )
     );
 
-    return () => unsub();
-    // Subscribe per unique student code
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
+    // Subscribe per unique student code & active teacher slot docs
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ctx.student.uniqueCode]);
+  }, [ctx.student.uniqueCode, teacherDocIdsKey]);
+
+  // Load current Student ID lock status when opening Profile tab
+  useEffect(() => {
+    const code = (ctx.student.uniqueCode || '').trim().toUpperCase();
+    if (!code || activeTab !== 'profile') return;
+    let cancelled = false;
+    setLockLoading(true);
+    void getStudentLockSummary(code)
+      .then((docSummary) => {
+        if (cancelled) return;
+        setLockDoc(docSummary);
+        if (docSummary?.activated) {
+          const supportsDev =
+            docSummary.authMethod === 'passkey' ||
+            docSummary.authMethod === 'device_key' ||
+            docSummary.authMethod === 'hybrid';
+          const hasPin = Boolean(docSummary.pinHash);
+          if (supportsDev && (hasLocalStudentDeviceKey(code) || !hasPin)) {
+            setVerifyMode('device');
+          } else {
+            setVerifyMode('password');
+          }
+          if (docSummary.authMethod === 'password') {
+            setTargetLockChoice('password');
+          } else if (docSummary.authMethod === 'passkey' || docSummary.authMethod === 'device_key') {
+            setTargetLockChoice('passkey');
+          } else {
+            setTargetLockChoice('hybrid');
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLockLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ctx.student.uniqueCode, activeTab]);
+
+  useEffect(() => {
+    if (!lockDoc?.lockUntil || lockDoc.lockUntil <= Date.now()) return;
+    const id = window.setInterval(() => setCooldownTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [lockDoc?.lockUntil]);
+
+  const isLockCooldown = Boolean(lockDoc?.lockUntil && lockDoc.lockUntil > cooldownTick);
+  const lockCooldownText =
+    lockDoc?.lockUntil && lockDoc.lockUntil > cooldownTick
+      ? formatRemainingCooldown(lockDoc.lockUntil)
+      : '';
 
   // Attendance stats
   const attendanceStats = useMemo(() => {
@@ -189,7 +316,15 @@ export const StudentShell: React.FC<StudentShellProps> = ({
     onOpenReportCard(report);
   };
 
-  const [activeLiveRoom, setActiveLiveRoom] = useState<LiveMeetingDoc | null>(null);
+  const [activeLiveRoom, setActiveLiveRoom] = useState<{
+    meeting: LiveMeetingDoc;
+    participantId: string;
+  } | null>(null);
+
+  const liveTeacherEnrollments = useMemo(
+    () => ctx.teachers.filter((t) => t.activeMeeting && t.activeMeeting.status === 'live'),
+    [ctx.teachers]
+  );
 
   const handleCopyUniqueCode = async () => {
     try {
@@ -265,11 +400,16 @@ export const StudentShell: React.FC<StudentShellProps> = ({
   const handleCloudRefresh = async () => {
     setIsSyncing(true);
     try {
-      const res = await fetchStudentPassFromCloud(ctx.student.uniqueCode);
+      const res = await fetchAllStudentPassesFromCloud(ctx.student.uniqueCode);
       if (res.status === 'found') {
         onRefreshPass();
         setSyncStatus('synced');
-        showToast('Latest records synced from cloud!', 'success');
+        showToast(
+          res.passes.length > 1
+            ? `Synced latest records across ${res.passes.length} teachers!`
+            : 'Latest records synced from cloud!',
+          'success'
+        );
       } else if (res.status === 'revoked') {
         showToast('This Unique Student ID was deactivated by your teacher.', 'error');
         onLogout();
@@ -281,6 +421,142 @@ export const StudentShell: React.FC<StudentShellProps> = ({
       showToast(formatCloudErrorMessage(err), 'warning');
     } finally {
       setIsSyncing(false);
+    }
+  };
+
+  const openLockEditor = () => {
+    const code = (ctx.student.uniqueCode || '').trim().toUpperCase();
+    setLockError('');
+    setCurrentPinInput('');
+    setActRollInput('');
+    setActSetupCodeInput('');
+    setNewLockPin('');
+    setConfirmLockPin('');
+    if (lockDoc?.activated) {
+      const supportsDev =
+        lockDoc.authMethod === 'passkey' ||
+        lockDoc.authMethod === 'device_key' ||
+        lockDoc.authMethod === 'hybrid';
+      const hasPin = Boolean(lockDoc.pinHash);
+      setVerifyMode(supportsDev && (hasLocalStudentDeviceKey(code) || !hasPin) ? 'device' : 'password');
+      if (lockDoc.authMethod === 'password') setTargetLockChoice('password');
+      else if (lockDoc.authMethod === 'passkey' || lockDoc.authMethod === 'device_key') {
+        setTargetLockChoice('passkey');
+      } else {
+        setTargetLockChoice('hybrid');
+      }
+    } else {
+      setTargetLockChoice('hybrid');
+    }
+    setShowLockEditor(true);
+  };
+
+  const handleSaveIdLock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = (ctx.student.uniqueCode || '').trim().toUpperCase();
+    if (!cleanCode) return;
+    setLockError('');
+
+    if (targetLockChoice === 'hybrid' || targetLockChoice === 'password') {
+      if (newLockPin.trim().length < 6) {
+        setLockError('Choose a new Password / PIN of at least 6 characters.');
+        return;
+      }
+      if (newLockPin.trim() !== confirmLockPin.trim()) {
+        setLockError('New Password / PIN and Confirm Password do not match.');
+        return;
+      }
+    }
+
+    setLockBusy(true);
+    try {
+      if (!lockDoc || !lockDoc.activated) {
+        if (!actRollInput.trim()) {
+          setLockError('Enter your Roll Number to verify your identity.');
+          return;
+        }
+        if (lockDoc?.setupCodeHash && !actSetupCodeInput.trim()) {
+          setLockError('Enter the Permanent Security Code assigned by your teacher.');
+          return;
+        }
+
+        let chosenMethod: StudentAuthMethod = 'password';
+        let webAuthnCredentialId = '';
+        let webAuthnPublicKey = '';
+        let deviceKeyPublicKey = '';
+        let methodLabel = 'Password / PIN';
+
+        if (targetLockChoice === 'passkey' || targetLockChoice === 'hybrid') {
+          const reg = await registerStudentDeviceCredential({
+            uniqueCode: cleanCode,
+            studentName: ctx.student.name || cleanCode,
+            preferPasskey: true
+          });
+          webAuthnCredentialId = reg.webAuthnCredentialId;
+          webAuthnPublicKey = reg.webAuthnPublicKey;
+          deviceKeyPublicKey = reg.deviceKeyPublicKey;
+          if (targetLockChoice === 'hybrid') {
+            chosenMethod = 'hybrid';
+            methodLabel = reg.usedPasskey
+              ? 'Passkey + Backup Password'
+              : 'Device Key + Backup Password';
+          } else {
+            chosenMethod = reg.usedPasskey ? 'passkey' : 'device_key';
+            methodLabel = reg.usedPasskey
+              ? 'Fingerprint / Face Passkey'
+              : 'Passwordless Device Key';
+          }
+        }
+
+        const updatedDoc = await verifyAndActivateStudent({
+          uniqueCode: cleanCode,
+          rollNo: actRollInput.trim(),
+          setupCode: actSetupCodeInput.trim(),
+          authMethod: chosenMethod,
+          pin: targetLockChoice === 'passkey' ? undefined : newLockPin.trim(),
+          webAuthnCredentialId,
+          webAuthnPublicKey,
+          deviceKeyPublicKey,
+          lastMethodLabel: methodLabel
+        });
+        setLockDoc(updatedDoc);
+        setShowLockEditor(false);
+        setNewLockPin('');
+        setConfirmLockPin('');
+        setActRollInput('');
+        setActSetupCodeInput('');
+        showToast(`ID lock active: ${updatedDoc.lastMethodLabel}`, 'success');
+      } else {
+        if (verifyMode === 'password' && !currentPinInput.trim()) {
+          setLockError('Enter your current Password / PIN to authorize this change.');
+          return;
+        }
+        const res = await changeStudentAuthLock({
+          uniqueCode: cleanCode,
+          verificationMode: verifyMode,
+          currentPin: currentPinInput.trim(),
+          targetChoice: targetLockChoice,
+          newPin: newLockPin.trim(),
+          studentName: ctx.student.name
+        });
+        setLockDoc(res.authDoc);
+        setShowLockEditor(false);
+        setCurrentPinInput('');
+        setNewLockPin('');
+        setConfirmLockPin('');
+        showToast(
+          res.cloudSynced
+            ? `ID lock updated (${res.authDoc.lastMethodLabel}). Your Permanent Security Code stayed unchanged.`
+            : `ID lock updated on this device (${res.authDoc.lastMethodLabel}). Your Permanent Security Code stayed unchanged.`,
+          'success'
+        );
+      }
+    } catch (err) {
+      const refreshed = await getStudentLockSummary(cleanCode).catch(() => null);
+      if (refreshed) setLockDoc(refreshed);
+      setLockError(formatCloudErrorMessage(err));
+    } finally {
+      setLockBusy(false);
     }
   };
 
@@ -464,43 +740,120 @@ export const StudentShell: React.FC<StudentShellProps> = ({
         </aside>
 
         {/* STUDENT PANELS */}
-        <main className="flex-1 min-w-0 pb-20 md:pb-6">
+        <main className="flex-1 min-w-0 pb-20 md:pb-6 space-y-5">
+          {ctx.teachers.length > 1 && (
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-sm space-y-3 no-print">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                    My Enrolled Teachers ({ctx.teachers.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Switch teachers to view each subject&apos;s attendance, marks, notices, and live
+                    classes.
+                  </p>
+                </div>
+                <span className="text-[11px] font-semibold text-sky-700">
+                  Active: {ctx.teacher.fullName || 'Class Teacher'} &middot; {ctx.cls.name}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {ctx.teachers.map((t) => {
+                  const isActive =
+                    (t.workspaceCode && t.workspaceCode === ctx.workspaceCode) ||
+                    (!t.workspaceCode && t.passDocId === ctx.passDocId);
+                  const isLive = t.activeMeeting?.status === 'live';
+                  return (
+                    <button
+                      key={`${t.workspaceCode || t.passDocId}_${t.teacher.email}`}
+                      type="button"
+                      onClick={() => onSwitchTeacher(t.workspaceCode || t.passDocId)}
+                      className={`p-3 rounded-xl border text-left transition flex items-start justify-between gap-2 ${
+                        isActive
+                          ? 'border-sky-600 bg-sky-50/80 ring-2 ring-sky-500/20'
+                          : 'border-slate-200 bg-slate-50/60 hover:bg-white hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-900 truncate">
+                          {t.teacher.fullName || 'Class Teacher'}
+                        </p>
+                        <p className="text-[11px] font-semibold text-indigo-700 truncate">
+                          {t.cls.name} ({t.cls.section || 'General'})
+                        </p>
+                        <p className="text-[10px] text-slate-400 truncate mt-0.5">
+                          {t.teacher.schoolName || 'AttendMark Academy'}
+                        </p>
+                      </div>
+                      <div className="shrink-0 flex flex-col items-end space-y-1">
+                        {isLive && (
+                          <span className="text-[10px] font-extrabold text-rose-600 whitespace-nowrap">
+                            ● Live
+                          </span>
+                        )}
+                        <span
+                          className={`text-[10px] font-bold whitespace-nowrap ${
+                            isActive ? 'text-sky-700' : 'text-slate-400'
+                          }`}
+                        >
+                          {isActive ? 'Viewing' : 'Switch'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* 1. STUDENT DASHBOARD */}
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
-              {ctx.activeMeeting?.status === 'live' && (
-                <div className="bg-gradient-to-r from-rose-600 via-indigo-600 to-violet-700 rounded-3xl p-5 text-white shadow-xl flex items-center justify-between gap-4 animate-pulse">
-                  <div className="flex items-center space-x-3">
-                    <div className="w-12 h-12 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
-                      <Video className="w-6 h-6 animate-bounce" />
-                    </div>
-                    <div>
-                      <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 bg-white/25 rounded-md">
-                        Live Class Now
-                      </span>
-                      <h3 className="text-lg font-bold mt-1">{ctx.activeMeeting.title}</h3>
-                      <p className="text-xs text-rose-100">
-                        {ctx.activeMeeting.className} &middot; Host is live
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!ctx.activeMeeting) return;
-                      const docData = await fetchMeetingDoc(ctx.activeMeeting.meetingId);
-                      if (docData) {
-                        setActiveLiveRoom(docData);
-                      } else {
-                        showToast('Could not load live meeting details.', 'error');
-                      }
-                    }}
-                    className="px-5 py-3 bg-white text-rose-700 hover:bg-rose-50 text-xs font-extrabold rounded-2xl shadow-lg transition whitespace-nowrap"
+              {liveTeacherEnrollments.map((liveTeacher) => {
+                const meeting = liveTeacher.activeMeeting;
+                if (!meeting) return null;
+                return (
+                  <div
+                    key={meeting.meetingId}
+                    className="bg-gradient-to-r from-rose-600 via-indigo-600 to-violet-700 rounded-3xl p-5 text-white shadow-xl flex flex-wrap items-center justify-between gap-4"
                   >
-                    Join Live Class
-                  </button>
-                </div>
-              )}
+                    <div className="flex items-center space-x-3">
+                      <div className="w-12 h-12 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
+                        <Video className="w-6 h-6 animate-bounce" />
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 bg-white/25 rounded-md">
+                          Live Class Now &middot; {liveTeacher.teacher.fullName || 'Teacher'}
+                        </span>
+                        <h3 className="text-lg font-bold mt-1">{meeting.title}</h3>
+                        <p className="text-xs text-rose-100">
+                          {meeting.className} &middot; Host is live
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const docData = await fetchMeetingDoc(meeting.meetingId);
+                        if (docData) {
+                          setActiveLiveRoom({
+                            meeting: docData,
+                            participantId:
+                              liveTeacher.passDocId ||
+                              ctx.passDocId ||
+                              ctx.student.uniqueCode.trim().toUpperCase()
+                          });
+                        } else {
+                          showToast('Could not load live meeting details.', 'error');
+                        }
+                      }}
+                      className="px-5 py-3 bg-white text-rose-700 hover:bg-rose-50 text-xs font-extrabold rounded-2xl shadow-lg transition whitespace-nowrap"
+                    >
+                      Join Live Class
+                    </button>
+                  </div>
+                );
+              })}
 
               <div className="bg-gradient-to-r from-sky-600 via-indigo-700 to-violet-700 rounded-3xl p-6 text-white shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
@@ -509,7 +862,8 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                   </span>
                   <h2 className="text-2xl font-extrabold mt-0.5">Hello, {ctx.student.name}</h2>
                   <p className="text-xs text-sky-100/90 mt-1">
-                    {ctx.cls.name} ({ctx.cls.section || 'General'}) &middot;{' '}
+                    {ctx.cls.name} ({ctx.cls.section || 'General'}) &middot; Teacher:{' '}
+                    {ctx.teacher.fullName || 'Class Teacher'} &middot;{' '}
                     {ctx.teacher.schoolName || 'AttendMark Academy'}
                   </p>
                 </div>
@@ -631,43 +985,59 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                 </p>
               </div>
 
-              {ctx.activeMeeting?.status === 'live' ? (
-                <div className="bg-gradient-to-r from-rose-600 via-indigo-600 to-violet-700 rounded-3xl p-6 text-white shadow-xl space-y-4">
-                  <div className="flex items-center space-x-3">
-                    <div className="w-12 h-12 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
-                      <Video className="w-6 h-6 animate-bounce" />
-                    </div>
-                    <div>
-                      <span className="text-[10px] font-extrabold uppercase px-2.5 py-0.5 bg-white/25 rounded-md">
-                        Active Live Class
-                      </span>
-                      <h3 className="text-xl font-bold mt-1">{ctx.activeMeeting.title}</h3>
-                      <p className="text-xs text-rose-100">
-                        {ctx.activeMeeting.className} &middot; Started at{' '}
-                        {new Date(ctx.activeMeeting.startedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit'
-                        })}
-                      </p>
-                    </div>
-                  </div>
+              {liveTeacherEnrollments.length > 0 ? (
+                <div className="space-y-4">
+                  {liveTeacherEnrollments.map((liveTeacher) => {
+                    const meeting = liveTeacher.activeMeeting;
+                    if (!meeting) return null;
+                    return (
+                      <div
+                        key={meeting.meetingId}
+                        className="bg-gradient-to-r from-rose-600 via-indigo-600 to-violet-700 rounded-3xl p-6 text-white shadow-xl space-y-4"
+                      >
+                        <div className="flex items-center space-x-3">
+                          <div className="w-12 h-12 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
+                            <Video className="w-6 h-6 animate-bounce" />
+                          </div>
+                          <div>
+                            <span className="text-[10px] font-extrabold uppercase px-2.5 py-0.5 bg-white/25 rounded-md">
+                              Active Live Class &middot; {liveTeacher.teacher.fullName || 'Teacher'}
+                            </span>
+                            <h3 className="text-xl font-bold mt-1">{meeting.title}</h3>
+                            <p className="text-xs text-rose-100">
+                              {meeting.className} &middot; Started at{' '}
+                              {new Date(meeting.startedAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit'
+                              })}
+                            </p>
+                          </div>
+                        </div>
 
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!ctx.activeMeeting) return;
-                      const docData = await fetchMeetingDoc(ctx.activeMeeting.meetingId);
-                      if (docData) {
-                        setActiveLiveRoom(docData);
-                      } else {
-                        showToast('Could not load live meeting details.', 'error');
-                      }
-                    }}
-                    className="w-full py-3.5 bg-white text-rose-700 hover:bg-rose-50 text-sm font-extrabold rounded-2xl shadow-lg transition flex items-center justify-center space-x-2"
-                  >
-                    <Video className="w-4 h-4" />
-                    <span>Join Live Class Room Now</span>
-                  </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const docData = await fetchMeetingDoc(meeting.meetingId);
+                            if (docData) {
+                              setActiveLiveRoom({
+                                meeting: docData,
+                                participantId:
+                                  liveTeacher.passDocId ||
+                                  ctx.passDocId ||
+                                  ctx.student.uniqueCode.trim().toUpperCase()
+                              });
+                            } else {
+                              showToast('Could not load live meeting details.', 'error');
+                            }
+                          }}
+                          className="w-full py-3.5 bg-white text-rose-700 hover:bg-rose-50 text-sm font-extrabold rounded-2xl shadow-lg transition flex items-center justify-center space-x-2"
+                        >
+                          <Video className="w-4 h-4" />
+                          <span>Join Live Class Room Now</span>
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-4 shadow-sm">
@@ -676,7 +1046,7 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                   </div>
                   <h3 className="text-lg font-bold text-slate-900">No Active Live Class Right Now</h3>
                   <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-                    When your teacher starts a live class, a notification and one-tap join button will appear here automatically.
+                    When any of your teachers starts a live class, a notification and one-tap join button will appear here automatically.
                   </p>
                 </div>
               )}
@@ -686,8 +1056,8 @@ export const StudentShell: React.FC<StudentShellProps> = ({
           {activeLiveRoom && (
             <LiveClassroomRoom
               role="student"
-              initialMeeting={activeLiveRoom}
-              participantId={ctx.student.uniqueCode.trim().toUpperCase()}
+              initialMeeting={activeLiveRoom.meeting}
+              participantId={activeLiveRoom.participantId}
               participantName={ctx.student.name}
               participantRollNo={ctx.student.rollNo}
               studentRecord={ctx.student}
@@ -1038,7 +1408,7 @@ export const StudentShell: React.FC<StudentShellProps> = ({
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-3">
                 <h3 className="font-bold text-slate-800 text-sm flex items-center space-x-2">
                   <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                  <span>Class Teacher &amp; School Details</span>
+                  <span>Active Teacher &amp; School Details</span>
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs pt-1">
                   <div>
@@ -1068,6 +1438,52 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                   </div>
                 </div>
               </div>
+
+              {ctx.teachers.length > 1 && (
+                <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-3">
+                  <h3 className="font-bold text-slate-800 text-sm">
+                    All Enrolled Teachers &amp; Classes ({ctx.teachers.length})
+                  </h3>
+                  <div className="divide-y divide-slate-100">
+                    {ctx.teachers.map((t) => {
+                      const isActive =
+                        (t.workspaceCode && t.workspaceCode === ctx.workspaceCode) ||
+                        (!t.workspaceCode && t.passDocId === ctx.passDocId);
+                      return (
+                        <div
+                          key={`${t.workspaceCode || t.passDocId}_list`}
+                          className="py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div>
+                            <p className="font-bold text-slate-900">
+                              {t.teacher.fullName || 'Class Teacher'}{' '}
+                              <span className="font-semibold text-indigo-700">
+                                &middot; {t.cls.name} ({t.cls.section || 'General'})
+                              </span>
+                            </p>
+                            <p className="text-[11px] text-slate-500">
+                              {t.teacher.schoolName || 'AttendMark Academy'}
+                              {t.teacher.email ? ` · ${t.teacher.email}` : ''}
+                              {t.teacher.phoneE164 ? ` · ${t.teacher.phoneE164}` : ''}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onSwitchTeacher(t.workspaceCode || t.passDocId)}
+                            className={`px-3 py-1.5 rounded-xl font-bold text-xs transition whitespace-nowrap ${
+                              isActive
+                                ? 'bg-sky-600 text-white'
+                                : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {isActive ? 'Currently Viewing' : 'View Teacher'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -1147,6 +1563,327 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                     </p>
                   </div>
                 </div>
+              </div>
+
+              {/* ID LOCK & LOGIN SECURITY CARD */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-sm flex items-center space-x-2">
+                      <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                      <span>ID Lock &amp; Login Security</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Choose how you unlock <span className="font-mono font-bold">{ctx.student.uniqueCode}</span> on sign-in. Your teacher-assigned Security Code never changes.
+                    </p>
+                  </div>
+                  {!showLockEditor && (
+                    <button
+                      type="button"
+                      disabled={lockLoading}
+                      onClick={openLockEditor}
+                      className="px-3.5 py-2 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl transition flex items-center justify-center space-x-1.5 whitespace-nowrap self-start sm:self-auto"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>{lockDoc?.activated ? 'Change ID Lock' : 'Set ID Lock'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {!showLockEditor ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-100 text-xs">
+                    <div>
+                      <span className="text-slate-400">Current ID Lock Mode</span>
+                      <p className="font-bold text-slate-800 text-sm mt-0.5">
+                        {lockLoading
+                          ? 'Checking lock status...'
+                          : lockDoc?.activated
+                            ? lockDoc.lastMethodLabel || 'Protected Lock'
+                            : 'Not Activated Yet'}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-slate-400">Device Credential on This Browser</span>
+                      <p className="font-bold text-slate-800 text-sm mt-0.5">
+                        {lockLoading
+                          ? '...'
+                          : lockDoc?.authMethod === 'password'
+                            ? 'Password Only (No Device Key)'
+                            : hasLocalStudentDeviceKey(ctx.student.uniqueCode)
+                              ? 'Bound to This Device'
+                              : lockDoc?.activated
+                                ? 'Bound to Another Device / Passkey'
+                                : 'Will Bind on Setup'}
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <form onSubmit={handleSaveIdLock} className="space-y-4 pt-3 border-t border-slate-100">
+                    {isLockCooldown && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold flex items-center justify-between gap-2">
+                        <span>Too many wrong tries. Try again after cooldown or ask your teacher to reset.</span>
+                        <span className="font-mono tabular-nums shrink-0">{lockCooldownText}</span>
+                      </div>
+                    )}
+
+                    {/* Step 1: Verify Current Identity */}
+                    {!lockDoc || !lockDoc.activated ? (
+                      <div className="space-y-3">
+                        <p className="text-xs font-semibold text-slate-700">
+                          1. Verify Your Identity First
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-600 mb-1">
+                              Your Roll Number *
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={actRollInput}
+                              onChange={(e) => {
+                                setActRollInput(e.target.value);
+                                setLockError('');
+                              }}
+                              placeholder={`e.g. ${ctx.student.rollNo || '101'}`}
+                              className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                            />
+                          </div>
+                          {Boolean(lockDoc?.setupCodeHash) && (
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                                Permanent Security Code *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={actSetupCodeInput}
+                                onChange={(e) => {
+                                  setActSetupCodeInput(e.target.value);
+                                  setLockError('');
+                                }}
+                                placeholder="e.g. K7M9P2"
+                                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono font-bold uppercase tracking-wider focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-3">
+                        <p className="text-xs font-semibold text-slate-700">
+                          1. Verify Current Lock ({lockDoc.lastMethodLabel})
+                        </p>
+
+                        {lockDoc.authMethod === 'hybrid' && Boolean(lockDoc.pinHash) && (
+                          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl text-[11px] font-bold">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVerifyMode('device');
+                                setLockError('');
+                              }}
+                              className={`py-1.5 px-2.5 rounded-lg transition whitespace-nowrap ${
+                                verifyMode === 'device'
+                                  ? 'bg-white text-sky-700 shadow-sm'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Verify Device Passkey / Key
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVerifyMode('password');
+                                setLockError('');
+                              }}
+                              className={`py-1.5 px-2.5 rounded-lg transition whitespace-nowrap ${
+                                verifyMode === 'password'
+                                  ? 'bg-white text-sky-700 shadow-sm'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Verify Current Password
+                            </button>
+                          </div>
+                        )}
+
+                        {verifyMode === 'device' ? (
+                          <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start space-x-2.5">
+                            <Fingerprint className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+                            <span>
+                              Your registered biometric passkey or cryptographic key on this device
+                              will be verified automatically when you save.
+                            </span>
+                          </div>
+                        ) : (
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-600 mb-1">
+                              Current Password / PIN *
+                            </label>
+                            <input
+                              type="password"
+                              required
+                              value={currentPinInput}
+                              onChange={(e) => {
+                                setCurrentPinInput(e.target.value);
+                                setLockError('');
+                              }}
+                              placeholder="Enter your existing Password / PIN"
+                              autoComplete="current-password"
+                              className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Step 2: Choose New Lock */}
+                    <div className="space-y-2.5">
+                      <p className="text-xs font-semibold text-slate-700">
+                        2. Choose New Unlock Method
+                      </p>
+                      <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-xl text-[11px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetLockChoice('hybrid');
+                            setLockError('');
+                          }}
+                          className={`py-1.5 px-2 rounded-lg transition whitespace-nowrap ${
+                            targetLockChoice === 'hybrid'
+                              ? 'bg-white text-sky-700 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Passkey + PIN
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetLockChoice('passkey');
+                            setLockError('');
+                          }}
+                          className={`py-1.5 px-2 rounded-lg transition whitespace-nowrap ${
+                            targetLockChoice === 'passkey'
+                              ? 'bg-white text-sky-700 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Device Lock Only
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTargetLockChoice('password');
+                            setLockError('');
+                          }}
+                          className={`py-1.5 px-2 rounded-lg transition whitespace-nowrap ${
+                            targetLockChoice === 'password'
+                              ? 'bg-white text-sky-700 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Password Only
+                        </button>
+                      </div>
+
+                      <p className="text-[11px] text-slate-500">
+                        {targetLockChoice === 'hybrid' &&
+                          'Binds this device’s biometric passkey / key, plus a new Backup Password / PIN.'}
+                        {targetLockChoice === 'passkey' &&
+                          'No password needed — locks directly to this device’s biometric passkey or key.'}
+                        {targetLockChoice === 'password' &&
+                          'Removes device binding and unlocks using only your personal Password / PIN.'}
+                      </p>
+                    </div>
+
+                    {(targetLockChoice === 'hybrid' || targetLockChoice === 'password') && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            {targetLockChoice === 'hybrid'
+                              ? 'New Backup Password / PIN *'
+                              : 'New Personal Password / PIN *'}{' '}
+                            (Min 6 chars)
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={newLockPin}
+                            onChange={(e) => {
+                              setNewLockPin(e.target.value);
+                              setLockError('');
+                            }}
+                            placeholder="At least 6 characters"
+                            autoComplete="new-password"
+                            className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Confirm New Password / PIN *
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={confirmLockPin}
+                            onChange={(e) => {
+                              setConfirmLockPin(e.target.value);
+                              setLockError('');
+                            }}
+                            placeholder="Re-enter new password"
+                            autoComplete="new-password"
+                            className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center space-x-2 text-[11px] text-slate-500">
+                      <KeyRound className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span>
+                        Only your login lock changes — your Permanent ID ({ctx.student.uniqueCode}) and Security Code remain identical.
+                      </span>
+                    </div>
+
+                    {lockError && (
+                      <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                        {lockError}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="submit"
+                        disabled={lockBusy || isLockCooldown}
+                        className="px-4 py-2.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl transition flex items-center space-x-1.5 whitespace-nowrap"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>
+                          {lockBusy
+                            ? 'Updating ID Lock...'
+                            : lockDoc?.activated
+                              ? 'Verify & Update ID Lock'
+                              : 'Verify & Lock ID'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={lockBusy}
+                        onClick={() => {
+                          setShowLockEditor(false);
+                          setLockError('');
+                        }}
+                        className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-60 text-slate-700 text-xs font-bold rounded-xl transition whitespace-nowrap"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
 
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">

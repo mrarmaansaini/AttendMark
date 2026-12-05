@@ -123,6 +123,15 @@ export function hasLocalStudentDeviceKey(uniqueCode: string): boolean {
   }
 }
 
+export function clearLocalStudentDeviceKey(uniqueCode: string): void {
+  const cleanCode = uniqueCode.trim().toUpperCase();
+  try {
+    localStorage.removeItem(`${STUDENT_DEVICE_KEY_PREFIX}${cleanCode}`);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
 export async function registerStudentDeviceCredential(params: {
   uniqueCode: string;
   studentName: string;
@@ -300,6 +309,7 @@ export function formatRemainingCooldown(lockUntilMs: number): string {
 
 export interface LocalStudentAuthCache extends StudentAuthDoc {
   claimedSetupCodeHash?: string;
+  localLockUpdatedAt?: number;
 }
 
 const LOCAL_STU_AUTH_PREFIX = 'attendmark_stu_auth_v1_';

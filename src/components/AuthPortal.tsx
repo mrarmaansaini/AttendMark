@@ -393,7 +393,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       return;
     }
     if (studentAuthDoc?.setupCodeHash && !actSetupCode.trim()) {
-      setStudentError('Enter the 6-character One-Time Setup Code shared by your teacher.');
+      setStudentError('Enter the 6-character Permanent Security Code shared by your teacher.');
       return;
     }
     if ((actMethod === 'password' || actMethod === 'hybrid') && actPin.trim().length < 6) {
@@ -1167,7 +1167,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             </div>
                             <div>
                               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                One-Time Setup Code {studentAuthDoc?.setupCodeHash ? '*' : '(If given)'}
+                                Permanent Security Code {studentAuthDoc?.setupCodeHash ? '*' : '(If given)'}
                               </label>
                               <input
                                 type="text"
@@ -1442,7 +1442,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         <span>
                           Enter your <strong>Unique Student ID</strong> (e.g.{' '}
                           <span className="font-mono font-bold">AM-48291A</span>). New IDs verify
-                          your Roll No &amp; One-Time Setup Code; active IDs verify your Passkey or
+                          your Roll No &amp; Security Code; active IDs verify your Passkey or
                           Password.
                         </span>
                       </div>

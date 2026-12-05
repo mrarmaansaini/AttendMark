@@ -31,6 +31,7 @@ import {
   WhiteboardStroke
 } from '../types/attendmark';
 import { hashTeacherPin, normalizeWorkspaceCode } from './attendmarkHelpers';
+import { getResolvedStudentPassDocId, resolveStudentPassDocIdForWorkspace } from './cloudSync';
 
 export async function resolvePinAuthProof(email: string, rawOrHash: string): Promise<string> {
   const clean = (rawOrHash || '').trim();
@@ -67,13 +68,24 @@ async function updateClassStudentPassesActiveMeeting(
   pinAuthProof: string,
   summary: ActiveMeetingSummary | null
 ): Promise<void> {
+  const workspaceCode = normalizeWorkspaceCode(db.profile.workspaceCode);
   const targets = db.students.filter((s) => s.classId === classId && s.uniqueCode);
-  for (let i = 0; i < targets.length; i += 400) {
-    const chunk = targets.slice(i, i + 400);
+  const passIds = await Promise.all(
+    targets.map(async (stu) => {
+      const baseCode = stu.uniqueCode.trim().toUpperCase();
+      if (workspaceCode) {
+        const slot = await resolveStudentPassDocIdForWorkspace(workspaceCode, baseCode, false);
+        if (slot?.passDocId) return slot.passDocId;
+      }
+      return getResolvedStudentPassDocId(workspaceCode, baseCode);
+    })
+  );
+
+  for (let i = 0; i < passIds.length; i += 400) {
+    const chunk = passIds.slice(i, i + 400);
     const batch = writeBatch(firestore);
-    chunk.forEach((stu) => {
-      const code = stu.uniqueCode.trim().toUpperCase();
-      batch.update(doc(firestore, 'studentPasses', code), {
+    chunk.forEach((passDocId) => {
+      batch.update(doc(firestore, 'studentPasses', passDocId), {
         activeMeeting: summary,
         pinAuthProof,
         updatedAt: serverTimestamp()
@@ -688,11 +700,16 @@ export async function buildMeetingAttendanceSummary(params: {
   const snap = await getDocs(
     query(collection(firestore, 'meetings', params.meeting.meetingId, 'participants'), limit(200))
   );
-  const byCode = new Map<string, number>();
+  const byExactId = new Map<string, number>();
+  const byBaseCode = new Map<string, number>();
   snap.docs.forEach((d) => {
     const data = d.data() as { participantId?: string; accumulatedSeconds?: number; role?: string };
     if (data.role === 'student' && data.participantId) {
-      byCode.set(data.participantId.toUpperCase(), Number(data.accumulatedSeconds) || 0);
+      const pId = data.participantId.toUpperCase();
+      const secs = Number(data.accumulatedSeconds) || 0;
+      byExactId.set(pId, secs);
+      const baseMatch = pId.replace(/M\d{1,2}$/, '');
+      byBaseCode.set(baseMatch, Math.max(byBaseCode.get(baseMatch) || 0, secs));
     }
   });
 
@@ -701,7 +718,10 @@ export async function buildMeetingAttendanceSummary(params: {
   const threshold = params.meeting.minAttendancePct || 75;
 
   return params.enrolledStudents.map((student) => {
-    const accSec = byCode.get((student.uniqueCode || '').trim().toUpperCase()) || 0;
+    const baseCode = (student.uniqueCode || '').trim().toUpperCase();
+    const resolvedDocId = getResolvedStudentPassDocId(params.meeting.workspaceCode, baseCode);
+    const accSec =
+      byExactId.get(resolvedDocId) ?? byExactId.get(baseCode) ?? byBaseCode.get(baseCode) ?? 0;
     const pct = Math.min(100, Math.round((accSec / totalMeetingSeconds) * 100));
     const suggestedStatus: AttendanceStatus = pct >= threshold ? 'PRESENT' : 'ABSENT';
     return {
