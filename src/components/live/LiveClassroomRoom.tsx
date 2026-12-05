@@ -19,7 +19,6 @@ import {
   PenTool,
   PhoneOff,
   Pin,
-  RotateCw,
   Send,
   Settings,
   ShieldAlert,
@@ -101,6 +100,7 @@ interface ParticipantItem {
   camOff: boolean;
   handRaisedAt: number;
   accumulatedSeconds: number;
+  joinedAt?: number;
 }
 
 type MediaStatus = 'requesting' | 'ready' | 'audio-only' | 'video-only' | 'denied' | 'unavailable';
@@ -196,7 +196,6 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const [camOff, setCamOff] = useState(false);
   const [handRaised, setHandRaised] = useState(false);
   const [isFullScreen, setIsFullScreen] = useState(false);
-  const [isRotated, setIsRotated] = useState(false);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
 
   const [rawStream, setRawStream] = useState<MediaStream | null>(null);
@@ -888,10 +887,13 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialMeeting.meetingId]);
 
+  const roomJoinedAtRef = useRef<number>(Date.now());
+
   // React to teacher mute-all counter or kick
   useEffect(() => {
     if (role !== 'student') return;
-    if (meeting.kickedCodes.includes(participantId) || myLobbyStatus === 'kicked' || myLobbyStatus === 'denied') {
+    const isFreshJoin = Date.now() - roomJoinedAtRef.current < 4000;
+    if (!isFreshJoin && (meeting.kickedCodes.includes(participantId) || myLobbyStatus === 'kicked' || myLobbyStatus === 'denied')) {
       showToast('You were removed from this live classroom.', 'error');
       void onExitRoom();
     }
@@ -1436,7 +1438,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   }
 
   return (
-    <div className={`fixed inset-0 bg-slate-950 text-white z-50 flex flex-col transition-transform ${isRotated ? 'rotate-90 scale-[0.88] origin-center' : ''}`}>
+    <div className="fixed inset-0 bg-slate-950 text-white z-50 flex flex-col">
       {/* Top Bar */}
       <header className="h-14 px-4 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center space-x-3 min-w-0">
@@ -1519,16 +1521,6 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             aria-label="Toggle Full Screen"
           >
             <Maximize2 className="w-4 h-4 text-sky-400" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setIsRotated((r) => !r)}
-            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition block sm:hidden"
-            title="Rotate Screen"
-            aria-label="Rotate Screen"
-          >
-            <RotateCw className="w-4 h-4 text-amber-400" />
           </button>
 
           <button
@@ -1711,8 +1703,8 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   isScreenSharing || pinnedId === 'self'
                     ? 'col-span-full min-h-[320px] sm:min-h-[460px] bg-slate-950 border-indigo-500/60 shadow-xl'
                     : cameraBg === 'translucent' && !camOff && hasVideoTrack
-                      ? 'min-h-[180px] bg-white/10 backdrop-blur-xl border-white/30 shadow-lg shadow-indigo-500/10'
-                      : 'min-h-[180px] bg-slate-900 border-slate-800'
+                      ? 'h-44 sm:h-52 bg-white/10 backdrop-blur-xl border-white/30 shadow-lg shadow-indigo-500/10'
+                      : 'h-44 sm:h-52 bg-slate-900 border-slate-800'
                 }`}
               >
                 <video
@@ -2490,12 +2482,26 @@ const RemoteParticipantTile: React.FC<{
   onPin: () => void;
 }> = ({ participant, stream, isPresentingScreen = false, speakerDeviceId = '', isPinned = false, onPin }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [frozenDataUrl, setFrozenDataUrl] = useState<string | null>(null);
 
   useEffect(() => {
     const el = videoRef.current;
     if (el && stream) {
+      setFrozenDataUrl(null);
       el.srcObject = stream;
       void el.play().catch(() => {});
+    } else if (!stream && videoRef.current) {
+      const v = videoRef.current;
+      if (v.videoWidth > 0 && v.videoHeight > 0) {
+        const c = document.createElement('canvas');
+        c.width = v.videoWidth;
+        c.height = v.videoHeight;
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(v, 0, 0, c.width, c.height);
+          setFrozenDataUrl(c.toDataURL('image/jpeg', 0.85));
+        }
+      }
     }
   }, [stream]);
 
@@ -2512,24 +2518,21 @@ const RemoteParticipantTile: React.FC<{
     <div
       className={`relative border rounded-3xl overflow-hidden flex items-center justify-center transition-all ${
         isPresentingScreen || isPinned
-          ? 'col-span-full min-h-[320px] sm:min-h-[460px] bg-slate-950 border-indigo-500/60 shadow-xl'
-          : 'min-h-[180px] bg-slate-900 border-slate-800'
+          ? 'col-span-full min-h-[300px] sm:min-h-[440px] bg-slate-950 border-indigo-500/60 shadow-xl'
+          : 'h-44 sm:h-52 bg-slate-900 border-slate-800'
       }`}
     >
-      {stream && (
+      {stream && !participant.camOff ? (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          className={
-            participant.camOff && !isPresentingScreen
-              ? 'w-0 h-0 opacity-0 pointer-events-none absolute'
-              : `w-full h-full ${isPresentingScreen ? 'object-contain' : 'object-cover'}`
-          }
+          className={`w-full h-full ${isPresentingScreen ? 'object-contain' : 'object-cover'}`}
         />
-      )}
-      {(!stream || (participant.camOff && !isPresentingScreen)) && (
-        <div className="w-14 h-14 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center font-extrabold text-xl">
+      ) : frozenDataUrl && participant.camOff ? (
+        <img src={frozenDataUrl} className="w-full h-full object-cover" alt="Frozen Frame" />
+      ) : (
+        <div className="w-12 h-12 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center font-extrabold text-lg">
           {(participant.name || 'U').charAt(0).toUpperCase()}
         </div>
       )}
