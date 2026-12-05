@@ -217,15 +217,30 @@ export const StudentFormModal: React.FC<StudentFormModalProps> = ({
 
   if (!open) return null;
 
+  const isCodeLocked = Boolean(editingStudent?.uniqueCode?.trim());
+
   const handleGenerateCode = () => {
+    if (isCodeLocked) return;
     setUniqueCode(generateUniqueStudentCode(new Set(existingCodes)));
+  };
+
+  const handleCopyLockedCode = () => {
+    const clean = uniqueCode.trim().toUpperCase();
+    if (!clean) return;
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(clean)
+        .then(() => showToast(`Copied Permanent ID: ${clean}`, 'success'))
+        .catch(() => showToast(`Permanent ID: ${clean}`, 'info'));
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !rollNo.trim() || !phoneRaw.trim()) return;
 
-    const cleanCode = uniqueCode.trim().toUpperCase();
+    const lockedCode = editingStudent?.uniqueCode?.trim().toUpperCase();
+    const cleanCode = lockedCode || uniqueCode.trim().toUpperCase();
     if (
       cleanCode &&
       existingCodes.has(cleanCode) &&
@@ -300,23 +315,42 @@ export const StudentFormModal: React.FC<StudentFormModalProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1">
-              Student Unique Access No. (Auto-generated if blank)
+              {isCodeLocked
+                ? 'Student Unique Access No. (Permanent · Cannot be recreated)'
+                : 'Student Unique Access No. (Auto-generated once on save)'}
             </label>
             <div className="flex space-x-2">
               <input
                 type="text"
                 value={uniqueCode}
-                onChange={(e) => setUniqueCode(e.target.value)}
+                readOnly={isCodeLocked}
+                onChange={(e) => {
+                  if (!isCodeLocked) setUniqueCode(e.target.value);
+                }}
                 placeholder="Auto e.g. AM-48291A"
-                className="flex-1 px-3.5 py-2 border border-slate-200 rounded-xl font-mono uppercase focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                className={`flex-1 px-3.5 py-2 border border-slate-200 rounded-xl font-mono uppercase focus:outline-none ${
+                  isCodeLocked
+                    ? 'bg-slate-100 text-slate-600 cursor-not-allowed'
+                    : 'focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500'
+                }`}
               />
-              <button
-                type="button"
-                onClick={handleGenerateCode}
-                className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition"
-              >
-                Generate
-              </button>
+              {isCodeLocked ? (
+                <button
+                  type="button"
+                  onClick={handleCopyLockedCode}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition whitespace-nowrap"
+                >
+                  Copy ID
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleGenerateCode}
+                  className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold transition whitespace-nowrap"
+                >
+                  Generate
+                </button>
+              )}
             </div>
           </div>
 
