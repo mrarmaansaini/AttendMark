@@ -42,9 +42,7 @@ interface AuthPortalProps {
     pin: string;
     workspaceCode?: string;
     emailVerified: boolean;
-    phoneVerified: boolean;
     emailVerifiedAt?: number;
-    phoneVerifiedAt?: number;
   }) => Promise<string | null>;
   onSendPasswordReset: (email: string) => Promise<string | null>;
   onStudentLogin: (code: string) => Promise<string | null>;
@@ -85,9 +83,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [regPin, setRegPin] = useState('');
   const [regStep, setRegStep] = useState<'details' | 'verify'>('details');
   const [regEmailVerified, setRegEmailVerified] = useState(false);
-  const [regPhoneVerified, setRegPhoneVerified] = useState(false);
   const [regEmailVerifiedAt, setRegEmailVerifiedAt] = useState<number | undefined>(undefined);
-  const [regPhoneVerifiedAt, setRegPhoneVerifiedAt] = useState<number | undefined>(undefined);
   const [onboardError, setOnboardError] = useState('');
   const [registerBusy, setRegisterBusy] = useState(false);
 
@@ -155,7 +151,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   };
 
   const regPhoneE164 = useMemo(
-    () => normalizePhoneNumberE164(regDialCode, regPhoneDigits),
+    () => (regPhoneDigits.trim() ? normalizePhoneNumberE164(regDialCode, regPhoneDigits) : ''),
     [regDialCode, regPhoneDigits]
   );
 
@@ -175,8 +171,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       setOnboardError('Please enter a valid Teacher Email ID (e.g. teacher@school.edu).');
       return;
     }
-    if (!regPhoneE164) {
-      setOnboardError('Please enter a valid Phone Number with country code for SMS OTP.');
+    if (regPhoneDigits.trim() && !regPhoneE164) {
+      setOnboardError('Please enter a valid Phone Number with country code, or leave it blank.');
       return;
     }
     if (cleanPin.length < 6) {
@@ -198,11 +194,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     try {
       await prepareTeacherAuthForVerification(cleanEmail, cleanPin);
       setRegEmailVerified(false);
-      setRegPhoneVerified(false);
       setRegEmailVerifiedAt(undefined);
-      setRegPhoneVerifiedAt(undefined);
       setRegStep('verify');
-      showToast('Step 2: Verify your Email ID and Phone Number via OTP.', 'info');
+      showToast('Step 2: Verify your Email ID to activate your teacher account.', 'info');
     } catch (err) {
       setOnboardError(formatCloudErrorMessage(err));
     } finally {
@@ -212,8 +206,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
   const handleCompleteVerifiedRegister = async () => {
     setOnboardError('');
-    if (!regEmailVerified || !regPhoneVerified) {
-      setOnboardError('Please verify both your Email ID and Phone Number via OTP to continue.');
+    if (!regEmailVerified) {
+      setOnboardError('Please verify your Email ID to continue.');
       return;
     }
     setRegisterBusy(true);
@@ -225,9 +219,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         school: regSchool,
         pin: regPin,
         emailVerified: true,
-        phoneVerified: true,
-        emailVerifiedAt: regEmailVerifiedAt || Date.now(),
-        phoneVerifiedAt: regPhoneVerifiedAt || Date.now()
+        emailVerifiedAt: regEmailVerifiedAt || Date.now()
       });
       if (err) {
         setOnboardError(err);
@@ -239,7 +231,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         setRegPin('');
         setRegStep('details');
         setRegEmailVerified(false);
-        setRegPhoneVerified(false);
       }
     } finally {
       setRegisterBusy(false);
@@ -710,9 +701,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   regStep === 'details' ? (
                     <div className="space-y-3">
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        Create a verified cloud teacher account. Both your{' '}
-                        <strong>Email ID</strong> and <strong>Phone Number</strong> will be verified
-                        by OTP to prevent fake accounts.
+                        Create a verified cloud teacher account. Your{' '}
+                        <strong>Email ID</strong> will be verified to prevent fake accounts.
                       </p>
 
                       <form onSubmit={handleProceedToVerification} className="space-y-2.5">
@@ -744,7 +734,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         </div>
                         <div>
                           <label className="block text-xs font-semibold text-slate-600 mb-1">
-                            Teacher Phone Number * (OTP Verified)
+                            Teacher Phone Number (Optional)
                           </label>
                           <div className="flex gap-2">
                             <select
@@ -761,12 +751,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             </select>
                             <input
                               type="tel"
-                              required
                               value={regPhoneDigits}
                               onChange={(e) =>
                                 setRegPhoneDigits(e.target.value.replace(/[^\d]/g, ''))
                               }
-                              placeholder="10-digit mobile number"
+                              placeholder="Optional contact mobile number"
                               className="flex-1 px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
                             />
                           </div>
@@ -814,7 +803,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                           >
                             {registerBusy
                               ? 'Preparing Verification...'
-                              : 'Continue to Email & Phone Verification'}
+                              : 'Continue to Email Verification'}
                           </button>
                         </div>
                       </form>
@@ -825,10 +814,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         <div>
                           <h4 className="text-sm font-bold text-slate-900 flex items-center space-x-1.5">
                             <ShieldCheck className="w-4 h-4 text-indigo-600" />
-                            <span>Verify Email ID &amp; Phone OTP</span>
+                            <span>Verify Email ID</span>
                           </h4>
                           <p className="text-[11px] text-slate-500">
-                            Complete both checks below to activate your verified teacher account.
+                            Complete email verification below to activate your verified teacher
+                            account.
                           </p>
                         </div>
                         <button
@@ -846,20 +836,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
                       <VerificationFlowCard
                         email={normalizeTeacherEmail(regEmail)}
-                        phoneE164={regPhoneE164}
                         emailVerified={regEmailVerified}
-                        phoneVerified={regPhoneVerified}
                         teacherPin={regPin}
-                        allowPhoneEdit={false}
-                        containerIdPrefix="auth-register"
                         onEmailVerified={(ts) => {
                           setRegEmailVerified(true);
                           setRegEmailVerifiedAt(ts);
-                          setOnboardError('');
-                        }}
-                        onPhoneVerified={(_verifiedPhone, ts) => {
-                          setRegPhoneVerified(true);
-                          setRegPhoneVerifiedAt(ts);
                           setOnboardError('');
                         }}
                         showToast={showToast}
@@ -873,15 +854,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
                       <button
                         type="button"
-                        disabled={registerBusy || !regEmailVerified || !regPhoneVerified}
+                        disabled={registerBusy || !regEmailVerified}
                         onClick={() => void handleCompleteVerifiedRegister()}
                         className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold text-xs rounded-xl shadow-sm transition whitespace-nowrap"
                       >
                         {registerBusy
                           ? 'Creating Verified Workspace...'
-                          : regEmailVerified && regPhoneVerified
+                          : regEmailVerified
                             ? 'Complete Verified Registration & Enter'
-                            : 'Verify Email & Phone OTP First'}
+                            : 'Verify Email ID First'}
                       </button>
                     </div>
                   )

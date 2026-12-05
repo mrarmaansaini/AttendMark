@@ -43,11 +43,7 @@ service cloud.firestore {
           'schoolName',
           'designation',
           'preferredWhatsAppApp',
-          'lowAttendanceThreshold',
-          'emailVerified',
-          'phoneVerified',
-          'emailVerifiedAt',
-          'phoneVerifiedAt'
+          'lowAttendanceThreshold'
         ])
         && profile.fullName is string && profile.fullName.size() >= 1 && profile.fullName.size() <= 120
         && profile.email is string && profile.email.size() >= 3 && profile.email.size() <= 160
@@ -55,11 +51,7 @@ service cloud.firestore {
         && (!('phoneE164' in profile) || (profile.phoneE164 is string && profile.phoneE164.size() <= 32))
         && (!('designation' in profile) || (profile.designation is string && profile.designation.size() <= 120))
         && (!('preferredWhatsAppApp' in profile) || (profile.preferredWhatsAppApp is string && profile.preferredWhatsAppApp.size() <= 64))
-        && (!('lowAttendanceThreshold' in profile) || (profile.lowAttendanceThreshold is number && profile.lowAttendanceThreshold >= 0 && profile.lowAttendanceThreshold <= 100))
-        && (!('emailVerified' in profile) || profile.emailVerified is bool)
-        && (!('phoneVerified' in profile) || profile.phoneVerified is bool)
-        && (!('emailVerifiedAt' in profile) || profile.emailVerifiedAt is number)
-        && (!('phoneVerifiedAt' in profile) || profile.phoneVerifiedAt is number);
+        && (!('lowAttendanceThreshold' in profile) || (profile.lowAttendanceThreshold is number && profile.lowAttendanceThreshold >= 0 && profile.lowAttendanceThreshold <= 100));
     }
 
     function isValidWorkspace(data) {

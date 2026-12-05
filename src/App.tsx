@@ -171,13 +171,12 @@ export function App() {
       school: string;
       pin: string;
       emailVerified: boolean;
-      phoneVerified: boolean;
       emailVerifiedAt?: number;
-      phoneVerifiedAt?: number;
     }): Promise<string | null> => {
       const cleanName = data.name.trim();
       const cleanEmail = normalizeTeacherEmail(data.email);
-      const cleanPhone = normalizePhoneNumberE164(data.phoneE164);
+      const rawPhone = data.phoneE164.trim();
+      const cleanPhone = rawPhone ? normalizePhoneNumberE164(rawPhone) : '';
       const cleanSchool = data.school.trim();
       const cleanPin = data.pin.trim();
 
@@ -187,14 +186,14 @@ export function App() {
       if (!isValidTeacherEmail(cleanEmail)) {
         return 'Please enter a valid Teacher Email ID (must contain @).';
       }
-      if (!cleanPhone) {
+      if (rawPhone && !cleanPhone) {
         return 'Please enter a valid Teacher Phone Number with country code.';
       }
       if (cleanPin.length < 6) {
         return 'Please choose a Password / PIN of at least 6 characters for secure account & email reset support.';
       }
-      if (!data.emailVerified || !data.phoneVerified) {
-        return 'Both Email ID and Phone Number must be verified by OTP before creating a new account.';
+      if (!data.emailVerified) {
+        return 'Email ID must be verified before creating a new account.';
       }
       const existing = savedAccounts.find(
         (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
@@ -213,9 +212,7 @@ export function App() {
         teacherPin: cleanPin,
         workspaceCode: generateWorkspaceCode(),
         emailVerified: true,
-        phoneVerified: true,
-        emailVerifiedAt: data.emailVerifiedAt || Date.now(),
-        phoneVerifiedAt: data.phoneVerifiedAt || Date.now()
+        emailVerifiedAt: data.emailVerifiedAt || Date.now()
       };
 
       try {

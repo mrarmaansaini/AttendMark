@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
 import {
   Award,
   BookOpen,
@@ -43,6 +44,7 @@ import {
   normalizeTeacherEmail,
   ParsedCsvStudent
 } from '../../utils/attendmarkHelpers';
+import { auth } from '../../firebase';
 import {
   connectCloudWorkspace,
   formatCloudErrorMessage,
@@ -129,6 +131,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
   const lastRemoteTimestampRef = useRef(0);
   const pendingRevokedCodesRef = useRef<Set<string>>(new Set());
   const pendingPrevPinHashRef = useRef<string | undefined>(undefined);
+  const hasPushErrorRef = useRef(false);
 
   const activeClass = useMemo(
     () => db.classes.find((c) => c.id === db.activeClassId) || db.classes[0],
@@ -179,7 +182,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         // Avoid redundant state replacement if serialized content matches
         const stripVolatile = (d: AttendMarkDb) =>
           JSON.stringify({
-            profile: { ...d.profile, teacherPin: '' },
+            profile: { ...d.profile, teacherPin: '', emailVerified: false, emailVerifiedAt: 0 },
             activeClassId: d.activeClassId,
             classes: d.classes,
             students: d.students,
@@ -194,13 +197,34 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         }
 
         isApplyingRemoteRef.current = true;
-        onUpdateDb(() => remoteDb);
+        onUpdateDb((prev) => {
+          const sameEmail =
+            normalizeTeacherEmail(prev.profile.email) ===
+            normalizeTeacherEmail(remoteDb.profile.email);
+          const keepEmailVerified =
+            Boolean(remoteDb.profile.emailVerified) ||
+            (sameEmail && Boolean(prev.profile.emailVerified));
+          const keepEmailVerifiedAt =
+            remoteDb.profile.emailVerifiedAt ||
+            (sameEmail ? prev.profile.emailVerifiedAt : undefined);
+          return {
+            ...remoteDb,
+            profile: {
+              ...remoteDb.profile,
+              emailVerified: keepEmailVerified,
+              emailVerifiedAt: keepEmailVerifiedAt
+            }
+          };
+        });
         setSyncStatusText(`Synced live at ${new Date().toLocaleTimeString()}`);
         setTimeout(() => {
           isApplyingRemoteRef.current = false;
         }, 100);
       },
       (status) => {
+        if (status === 'synced' && hasPushErrorRef.current) {
+          return;
+        }
         setSyncStatus(status);
       }
     );
@@ -209,6 +233,29 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     // Intentionally re-subscribe only when workspace identity or auth credentials change
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [db.profile.workspaceCode, db.profile.email, db.profile.teacherPin]);
+
+  // Hydrate emailVerified from Firebase Auth when auth restores asynchronously after reload
+  useEffect(() => {
+    const cleanEmail = normalizeTeacherEmail(db.profile.email);
+    if (!cleanEmail) return;
+    const unsub = onAuthStateChanged(auth, (user) => {
+      if (user?.emailVerified && user.email?.toLowerCase() === cleanEmail && !db.profile.emailVerified) {
+        isApplyingRemoteRef.current = true;
+        onUpdateDb((prev) => ({
+          ...prev,
+          profile: {
+            ...prev.profile,
+            emailVerified: true,
+            emailVerifiedAt: prev.profile.emailVerifiedAt || Date.now()
+          }
+        }));
+        setTimeout(() => {
+          isApplyingRemoteRef.current = false;
+        }, 100);
+      }
+    });
+    return () => unsub();
+  }, [db.profile.email, db.profile.emailVerified, onUpdateDb]);
 
   // Auto-migrate legacy v2.0 local teachers without a workspaceCode & push debounced local edits
   useEffect(() => {
@@ -245,10 +292,12 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
           }, 100);
         }
 
+        hasPushErrorRef.current = false;
         setSyncStatus('synced');
         setSyncStatusText(`Synced to cloud (${assignedCode}) at ${new Date().toLocaleTimeString()}`);
       } catch (err) {
         const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+        hasPushErrorRef.current = !offline;
         setSyncStatus(offline ? 'offline' : 'error');
         setSyncStatusText(
           offline
@@ -297,10 +346,12 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
           profile: { ...prev.profile, workspaceCode: assignedCode }
         }));
       }
+      hasPushErrorRef.current = false;
       setSyncStatus('synced');
       setSyncStatusText(`Cloud synced (${assignedCode}) at ${new Date().toLocaleTimeString()}`);
       showToast('All classroom records and student passes synced to cloud!', 'success');
     } catch (err) {
+      hasPushErrorRef.current = true;
       setSyncStatus('error');
       const msg = formatCloudErrorMessage(err);
       setSyncStatusText(msg);
@@ -901,18 +952,12 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
 
         {/* CONTENT PANELS */}
         <main className="flex-1 min-w-0 pb-20 md:pb-6">
-          {(!db.profile.emailVerified || !db.profile.phoneVerified) && activeTab !== 'profile' && (
+          {!db.profile.emailVerified && activeTab !== 'profile' && (
             <div className="mb-5 bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 no-print">
               <div className="flex items-start space-x-2.5">
                 <ShieldAlert className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
                 <p className="text-xs font-medium text-indigo-950">
-                  Please verify your{' '}
-                  {!db.profile.emailVerified && !db.profile.phoneVerified
-                    ? 'Email ID and Phone Number'
-                    : !db.profile.emailVerified
-                      ? 'Email ID'
-                      : 'Phone Number'}{' '}
-                  via OTP to complete your teacher account verification.
+                  Please verify your Email ID to complete your teacher account verification.
                 </p>
               </div>
               <button

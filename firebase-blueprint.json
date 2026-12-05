@@ -44,7 +44,7 @@
         },
         "profile": {
           "type": "object",
-          "description": "Teacher display profile without raw PIN, including emailVerified and phoneVerified status flags."
+          "description": "Teacher display profile without raw PIN (email verification state is tracked via Firebase Auth)."
         },
         "activeClassId": {
           "type": "string",

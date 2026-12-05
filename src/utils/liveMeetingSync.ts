@@ -12,6 +12,7 @@ import {
   setDoc,
   Unsubscribe,
   updateDoc,
+  where,
   writeBatch
 } from 'firebase/firestore';
 import { firestore, handleFirestoreError, OperationType } from '../firebase';
@@ -557,22 +558,32 @@ export function subscribeWebRtcSignals(
   myParticipantId: string,
   onSignal: (signal: { id: string; fromId: string; toId: string; type: 'offer' | 'answer' | 'ice'; payload: string }) => void
 ): Unsubscribe {
-  const q = query(collection(firestore, 'meetings', meetingId, 'signals'), limit(200));
-  return onSnapshot(q, (snap) => {
-    snap.docChanges().forEach((change) => {
-      if (change.type !== 'added') return;
-      const data = change.doc.data() as {
-        fromId: string;
-        toId: string;
-        type: 'offer' | 'answer' | 'ice';
-        payload: string;
-      };
-      if (data.toId === myParticipantId) {
-        onSignal({ id: change.doc.id, ...data });
-        void deleteDoc(change.doc.ref).catch(() => {});
-      }
-    });
-  });
+  const q = query(
+    collection(firestore, 'meetings', meetingId, 'signals'),
+    where('toId', '==', myParticipantId),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      snap.docChanges().forEach((change) => {
+        if (change.type !== 'added') return;
+        const data = change.doc.data() as {
+          fromId: string;
+          toId: string;
+          type: 'offer' | 'answer' | 'ice';
+          payload: string;
+        };
+        if (data.toId === myParticipantId) {
+          onSignal({ id: change.doc.id, ...data });
+          void deleteDoc(change.doc.ref).catch(() => {});
+        }
+      });
+    },
+    () => {
+      // Ignore transient signaling listener error
+    }
+  );
 }
 
 export async function buildMeetingAttendanceSummary(params: {

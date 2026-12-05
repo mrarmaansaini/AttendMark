@@ -4,6 +4,7 @@ import {
   BarChart3,
   Check,
   ChevronRight,
+  Eraser,
   FlipHorizontal,
   Hand,
   HelpCircle,
@@ -11,18 +12,23 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  MonitorOff,
+  MonitorUp,
   PanelRightOpen,
   PenTool,
   PhoneOff,
   Send,
+  Settings,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Undo2,
   Unlock,
   Users,
   Video,
   VideoOff,
+  Volume2,
   X
 } from 'lucide-react';
 import {
@@ -30,8 +36,11 @@ import {
   CameraBackgroundId,
   CameraEffectController,
   CameraMirrorMode,
-  createCameraEffectProcessor
+  CameraQualityPreset,
+  createCameraEffectProcessor,
+  warmupPersonSegmenter
 } from '../../utils/cameraEffects';
+import { playMeetNotificationSound, unlockMeetAudio } from '../../utils/meetAudioAlerts';
 import {
   LiveMeetingDoc,
   LobbyStatus,
@@ -64,6 +73,7 @@ import {
   upsertParticipantJoin,
   voteMeetingPoll
 } from '../../utils/liveMeetingSync';
+import { MediaDeviceOption, MeetSettingsModal } from './MeetSettingsModal';
 
 interface LiveClassroomRoomProps {
   role: 'teacher' | 'student';
@@ -95,9 +105,62 @@ type MediaStatus = 'requesting' | 'ready' | 'audio-only' | 'video-only' | 'denie
 const ICE_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' }
-  ]
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ],
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
+  iceCandidatePoolSize: 4
 };
+
+const PEN_SIZES = [
+  { value: 2, label: 'Fine' },
+  { value: 4, label: 'Med' },
+  { value: 8, label: 'Bold' },
+  { value: 14, label: 'Marker' }
+] as const;
+
+const ERASER_SIZES = [
+  { value: 12, label: 'S' },
+  { value: 24, label: 'M' },
+  { value: 40, label: 'L' },
+  { value: 64, label: 'XL' }
+] as const;
+
+function buildVideoConstraint(
+  quality: CameraQualityPreset,
+  deviceId: string
+): MediaTrackConstraints {
+  const base: MediaTrackConstraints =
+    quality === 'fhd'
+      ? { width: { ideal: 1920, min: 640 }, height: { ideal: 1080, min: 360 }, frameRate: { ideal: 30, max: 30 } }
+      : quality === 'hd'
+        ? { width: { ideal: 1280, min: 640 }, height: { ideal: 720, min: 360 }, frameRate: { ideal: 30, max: 30 } }
+        : { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 24 } };
+
+  if (deviceId) {
+    base.deviceId = { exact: deviceId };
+  } else {
+    base.facingMode = 'user';
+  }
+  return base;
+}
+
+function buildAudioConstraint(
+  deviceId: string,
+  noiseSuppression: boolean
+): MediaTrackConstraints {
+  const base: MediaTrackConstraints = {
+    echoCancellation: noiseSuppression,
+    noiseSuppression,
+    autoGainControl: true
+  };
+  if (deviceId) {
+    base.deviceId = { exact: deviceId };
+  }
+  return base;
+}
 
 export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   role,
@@ -135,28 +198,84 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const [mediaStatus, setMediaStatus] = useState<MediaStatus>('requesting');
   const [mediaErrorMsg, setMediaErrorMsg] = useState('');
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [remoteScreenSharing, setRemoteScreenSharing] = useState<Record<string, boolean>>({});
+
+  // Camera effects & screen sharing
   const [mirrorMode, setMirrorMode] = useState<CameraMirrorMode>('self');
   const [cameraBg, setCameraBg] = useState<CameraBackgroundId>('none');
   const [showCameraEffects, setShowCameraEffects] = useState(false);
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
+
+  // Meet settings & devices
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [cameras, setCameras] = useState<MediaDeviceOption[]>([]);
+  const [mics, setMics] = useState<MediaDeviceOption[]>([]);
+  const [speakers, setSpeakers] = useState<MediaDeviceOption[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [selectedMicId, setSelectedMicId] = useState('');
+  const [selectedSpeakerId, setSelectedSpeakerId] = useState('');
+  const [cameraQuality, setCameraQuality] = useState<CameraQualityPreset>('hd');
+  const [noiseSuppression, setNoiseSuppression] = useState(true);
+  const [lowLatencyMode, setLowLatencyMode] = useState(true);
+
+  // Notification chimes & volume
+  const [notifSoundEnabled, setNotifSoundEnabled] = useState(true);
+  const [notifVolume, setNotifVolume] = useState(0.75);
+  const [notifToastEnabled, setNotifToastEnabled] = useState(true);
 
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const dataChannelsRef = useRef<Map<string, RTCDataChannel>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const makingOfferRef = useRef<Map<string, boolean>>(new Map());
+  const iceRestartTimersRef = useRef<Map<string, number>>(new Map());
+
   const rawStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
   const effectCtrlRef = useRef<CameraEffectController | null>(null);
   const processedForRawRef = useRef<MediaStream | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
+
   const micMutedRef = useRef(micMuted);
   micMutedRef.current = micMuted;
   const camOffRef = useRef(camOff);
   camOffRef.current = camOff;
+  const isScreenSharingRef = useRef(isScreenSharing);
+  isScreenSharingRef.current = isScreenSharing;
+  const cameraQualityRef = useRef(cameraQuality);
+  cameraQualityRef.current = cameraQuality;
+  const lowLatencyModeRef = useRef(lowLatencyMode);
+  lowLatencyModeRef.current = lowLatencyMode;
+  const notifSoundEnabledRef = useRef(notifSoundEnabled);
+  notifSoundEnabledRef.current = notifSoundEnabled;
+  const notifVolumeRef = useRef(notifVolume);
+  notifVolumeRef.current = notifVolume;
+  const notifToastEnabledRef = useRef(notifToastEnabled);
+  notifToastEnabledRef.current = notifToastEnabled;
 
+  // Whiteboard state & refs (avoid recreating Konva stage on tool/color/size switch)
   const whiteboardContainerRef = useRef<HTMLDivElement | null>(null);
   const konvaStageRef = useRef<Konva.Stage | null>(null);
   const konvaLayerRef = useRef<Konva.Layer | null>(null);
   const [wbColor, setWbColor] = useState('#1e293b');
   const [wbTool, setWbTool] = useState<'pen' | 'eraser'>('pen');
+  const [wbPenSize, setWbPenSize] = useState<number>(4);
+  const [wbEraserSize, setWbEraserSize] = useState<number>(24);
   const strokesRef = useRef<WhiteboardStroke[]>(strokes);
   strokesRef.current = strokes;
+  const wbToolRef = useRef(wbTool);
+  wbToolRef.current = wbTool;
+  const wbColorRef = useRef(wbColor);
+  wbColorRef.current = wbColor;
+  const wbPenSizeRef = useRef(wbPenSize);
+  wbPenSizeRef.current = wbPenSize;
+  const wbEraserSizeRef = useRef(wbEraserSize);
+  wbEraserSizeRef.current = wbEraserSize;
+
+  // Participant arrival tracking for chime alerts
+  const participantsInitializedRef = useRef(false);
+  const seenWaitingIdsRef = useRef<Set<string>>(new Set());
+  const seenAdmittedIdsRef = useRef<Set<string>>(new Set());
 
   const myParticipant = useMemo(
     () => participants.find((p) => p.participantId === participantId),
@@ -171,10 +290,97 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   const isAdmitted = myLobbyStatus === 'admitted';
   const canDrawOnBoard = role === 'teacher' || meeting.allowWhiteboardDraw;
+  const canDrawOnBoardRef = useRef(canDrawOnBoard);
+  canDrawOnBoardRef.current = canDrawOnBoard;
 
-  // Attach newly granted tracks to all active peer connections & renegotiate
+  // Unlock Web Audio on user interaction in the meet room
+  useEffect(() => {
+    const unlock = () => unlockMeetAudio();
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Pre-warm MediaPipe segmenter smoothly after entering room
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void warmupPersonSegmenter();
+    }, 600);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const refreshMediaDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const cams = list
+        .filter((d) => d.kind === 'videoinput')
+        .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Camera ${i + 1}` }));
+      const audioIns = list
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Microphone ${i + 1}` }));
+      const audioOuts = list
+        .filter((d) => d.kind === 'audiooutput')
+        .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `Speaker ${i + 1}` }));
+      setCameras(cams);
+      setMics(audioIns);
+      setSpeakers(audioOuts);
+    } catch {
+      // Ignore enumerate failure
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!navigator.mediaDevices?.addEventListener) return;
+    const handler = () => void refreshMediaDevices();
+    navigator.mediaDevices.addEventListener('devicechange', handler);
+    return () => navigator.mediaDevices.removeEventListener('devicechange', handler);
+  }, [refreshMediaDevices]);
+
+  const tuneSenderParams = useCallback(async (sender: RTCRtpSender, isScreen = false) => {
+    if (!sender.track || sender.track.kind !== 'video') return;
+    try {
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      if (lowLatencyModeRef.current) {
+        params.degradationPreference = 'maintain-framerate';
+      }
+      params.encodings[0].maxBitrate = isScreen
+        ? 3_500_000
+        : cameraQualityRef.current === 'fhd'
+          ? 2_500_000
+          : cameraQualityRef.current === 'hd'
+            ? 1_800_000
+            : 850_000;
+      params.encodings[0].maxFramerate =
+        isScreen || cameraQualityRef.current !== 'sd' ? 30 : 24;
+      await sender.setParameters(params).catch(() => {});
+    } catch {
+      // Some browsers restrict setParameters
+    }
+  }, []);
+
+  const broadcastScreenShareMeta = useCallback((active: boolean) => {
+    const payload = JSON.stringify({ type: 'screen-share', active });
+    dataChannelsRef.current.forEach((dc) => {
+      if (dc.readyState === 'open') {
+        try {
+          dc.send(payload);
+        } catch {
+          // Ignore channel write error
+        }
+      }
+    });
+  }, []);
+
+  // Attach newly granted or swapped tracks to all active peer connections
   const syncStreamWithPeers = useCallback(
-    async (stream: MediaStream) => {
+    async (stream: MediaStream, opts?: { isScreen?: boolean }) => {
       for (const [remoteId, pc] of peersRef.current.entries()) {
         if (pc.signalingState === 'closed') continue;
         let tracksAdded = false;
@@ -183,13 +389,16 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           const matchingSender = senders.find((s) => s.track && s.track.kind === track.kind);
           if (matchingSender) {
             await matchingSender.replaceTrack(track).catch(() => {});
+            await tuneSenderParams(matchingSender, Boolean(opts?.isScreen));
           } else {
-            pc.addTrack(track, stream);
+            const added = pc.addTrack(track, stream);
+            await tuneSenderParams(added, Boolean(opts?.isScreen));
             tracksAdded = true;
           }
         }
         if (tracksAdded && pc.signalingState === 'stable') {
           try {
+            makingOfferRef.current.set(remoteId, true);
             const offer = await pc.createOffer();
             await pc.setLocalDescription(offer);
             await sendWebRtcSignal({
@@ -201,18 +410,32 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             });
           } catch {
             // Ignore negotiation race
+          } finally {
+            makingOfferRef.current.set(remoteId, false);
           }
         }
       }
     },
-    [meeting.meetingId, participantId]
+    [meeting.meetingId, participantId, tuneSenderParams]
   );
 
-  // Request camera and microphone permissions with graceful audio-only / video-only fallback
+  // Request camera and microphone permissions with high quality + graceful fallback
   const requestMediaPermissions = useCallback(
-    async (opts?: { wantAudio?: boolean; wantVideo?: boolean; userInitiated?: boolean }) => {
+    async (opts?: {
+      wantAudio?: boolean;
+      wantVideo?: boolean;
+      userInitiated?: boolean;
+      cameraId?: string;
+      micId?: string;
+      quality?: CameraQualityPreset;
+      noiseSupp?: boolean;
+    }) => {
       const wantAudio = opts?.wantAudio ?? true;
       const wantVideo = opts?.wantVideo ?? true;
+      const camId = opts?.cameraId ?? selectedCameraId;
+      const micId = opts?.micId ?? selectedMicId;
+      const quality = opts?.quality ?? cameraQuality;
+      const noiseSupp = opts?.noiseSupp ?? noiseSuppression;
 
       if (!navigator.mediaDevices?.getUserMedia) {
         setMediaStatus('unavailable');
@@ -229,19 +452,30 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: wantAudio
-            ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-            : false,
-          video: wantVideo ? { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } } : false
+          audio: wantAudio ? buildAudioConstraint(micId, noiseSupp) : false,
+          video: wantVideo ? buildVideoConstraint(quality, camId) : false
         });
         status = wantAudio && wantVideo ? 'ready' : wantAudio ? 'audio-only' : 'video-only';
       } catch (err) {
         lastErr = err;
-        // Fallback to audio-only if video device is missing/busy
-        if (wantAudio && wantVideo) {
+        // Retry with relaxed video constraints if exact quality/device failed
+        if (wantVideo) {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
-              audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+              audio: wantAudio ? buildAudioConstraint(micId, noiseSupp) : false,
+              video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+            });
+            status = wantAudio ? 'ready' : 'video-only';
+          } catch (relaxedErr) {
+            lastErr = relaxedErr;
+          }
+        }
+
+        // Fallback to audio-only if video device is missing/busy
+        if (!stream && wantAudio && wantVideo) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: buildAudioConstraint(micId, noiseSupp),
               video: false
             });
             status = 'audio-only';
@@ -254,7 +488,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             try {
               stream = await navigator.mediaDevices.getUserMedia({
                 audio: false,
-                video: { facingMode: 'user' }
+                video: buildVideoConstraint(quality, camId)
               });
               status = 'video-only';
               setMicMuted(true);
@@ -288,6 +522,10 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         return null;
       }
 
+      stream.getVideoTracks().forEach((t) => {
+        t.contentHint = 'motion';
+      });
+
       // Dispose any active canvas effect & stop old hardware tracks before swapping
       if (effectCtrlRef.current) {
         effectCtrlRef.current.dispose();
@@ -306,19 +544,43 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       });
 
       rawStreamRef.current = stream;
-      localStreamRef.current = stream;
       setRawStream(stream);
-      setLocalStream(stream);
       setMediaStatus(status);
       setMediaErrorMsg('');
+      void refreshMediaDevices();
 
-      await syncStreamWithPeers(stream);
+      // If teacher is currently screen-sharing, keep presenting the screen video track while updating mic audio
+      if (isScreenSharingRef.current && screenStreamRef.current) {
+        const combined = new MediaStream();
+        screenStreamRef.current.getVideoTracks().forEach((t) => combined.addTrack(t));
+        const audioTrack =
+          stream.getAudioTracks()[0] || screenStreamRef.current.getAudioTracks()[0];
+        if (audioTrack) combined.addTrack(audioTrack);
+        localStreamRef.current = combined;
+        setLocalStream(combined);
+        await syncStreamWithPeers(combined, { isScreen: true });
+      } else {
+        localStreamRef.current = stream;
+        setLocalStream(stream);
+        await syncStreamWithPeers(stream, { isScreen: false });
+      }
+
       if (opts?.userInitiated) {
-        showToast('Camera & microphone connected!', 'success');
+        showToast('Camera & microphone connected in HD!', 'success');
       }
       return stream;
     },
-    [meeting.meetingId, participantId, showToast, syncStreamWithPeers]
+    [
+      cameraQuality,
+      meeting.meetingId,
+      noiseSuppression,
+      participantId,
+      refreshMediaDevices,
+      selectedCameraId,
+      selectedMicId,
+      showToast,
+      syncStreamWithPeers
+    ]
   );
 
   // Initialize local camera/mic on mount
@@ -334,27 +596,48 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     };
     void init();
 
+    const timersMap = iceRestartTimersRef.current;
+    const peersMap = peersRef.current;
+    const dcMap = dataChannelsRef.current;
+
     return () => {
       active = false;
+      timersMap.forEach((id) => window.clearTimeout(id));
+      timersMap.clear();
       if (effectCtrlRef.current) {
         effectCtrlRef.current.dispose();
         effectCtrlRef.current = null;
         processedForRawRef.current = null;
+      }
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current = null;
       }
       if (rawStreamRef.current) {
         rawStreamRef.current.getTracks().forEach((t) => t.stop());
         rawStreamRef.current = null;
       }
       localStreamRef.current = null;
-      peersRef.current.forEach((pc) => pc.close());
-      peersRef.current.clear();
+      dcMap.forEach((dc) => dc.close());
+      dcMap.clear();
+      peersMap.forEach((pc) => pc.close());
+      peersMap.clear();
     };
     // Run once on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Apply camera-only background & mirror effects without restarting hardware devices
+  // Apply camera-only background & mirror effects without restarting hardware devices (paused while screen sharing)
   useEffect(() => {
+    if (isScreenSharing) {
+      if (effectCtrlRef.current) {
+        effectCtrlRef.current.dispose();
+        effectCtrlRef.current = null;
+        processedForRawRef.current = null;
+      }
+      return;
+    }
+
     if (!rawStream) return;
 
     const hasVideo = rawStream.getVideoTracks().length > 0;
@@ -378,7 +661,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         processedForRawRef.current = rawStream;
         localStreamRef.current = ctrl.stream;
         setLocalStream(ctrl.stream);
-        void syncStreamWithPeers(ctrl.stream);
+        void syncStreamWithPeers(ctrl.stream, { isScreen: false });
       }
     } else {
       if (effectCtrlRef.current) {
@@ -389,18 +672,119 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       if (localStreamRef.current !== rawStream) {
         localStreamRef.current = rawStream;
         setLocalStream(rawStream);
-        void syncStreamWithPeers(rawStream);
+        void syncStreamWithPeers(rawStream, { isScreen: false });
       }
     }
-  }, [rawStream, cameraBg, mirrorMode, camOff, syncStreamWithPeers]);
+  }, [rawStream, cameraBg, mirrorMode, camOff, isScreenSharing, syncStreamWithPeers]);
 
-  // Re-attach local <video> stream whenever stream, camOff, or stage mode changes
+  // Re-attach local <video> stream whenever stream, camOff, screen share, or stage mode changes
   useEffect(() => {
     if (localVideoRef.current && localStream) {
       localVideoRef.current.srcObject = localStream;
       void localVideoRef.current.play().catch(() => {});
     }
-  }, [localStream, camOff, meeting.activeStageMode]);
+  }, [localStream, camOff, isScreenSharing, meeting.activeStageMode]);
+
+  // Stop teacher screen share cleanly & restore camera
+  const stopScreenShare = useCallback(() => {
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      screenStreamRef.current = null;
+    }
+    setIsScreenSharing(false);
+    isScreenSharingRef.current = false;
+    broadcastScreenShareMeta(false);
+
+    // Restore actual camera state to participants collection
+    void updateParticipantState(meeting.meetingId, participantId, {
+      camOff: camOffRef.current
+    }).catch(() => {});
+
+    const raw = rawStreamRef.current;
+    if (raw) {
+      localStreamRef.current = raw;
+      setLocalStream(raw);
+      void syncStreamWithPeers(raw, { isScreen: false });
+    }
+  }, [broadcastScreenShareMeta, meeting.meetingId, participantId, syncStreamWithPeers]);
+
+  // Start / stop screen share (Teacher only)
+  const toggleScreenShare = async () => {
+    if (role !== 'teacher') return;
+
+    if (isScreenSharing) {
+      stopScreenShare();
+      showToast('Screen sharing stopped.', 'info');
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showToast('Screen sharing is not supported in this browser.', 'error');
+      return;
+    }
+
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30, max: 30 }
+        },
+        audio: true
+      });
+
+      const screenVideo = displayStream.getVideoTracks()[0];
+      if (!screenVideo) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      screenVideo.contentHint = 'detail';
+      screenVideo.onended = () => {
+        stopScreenShare();
+      };
+
+      screenStreamRef.current = displayStream;
+
+      const combined = new MediaStream();
+      combined.addTrack(screenVideo);
+      const micAudio = rawStreamRef.current?.getAudioTracks()[0];
+      const tabAudio = displayStream.getAudioTracks()[0];
+      if (micAudio) {
+        combined.addTrack(micAudio);
+      } else if (tabAudio) {
+        combined.addTrack(tabAudio);
+      }
+
+      isScreenSharingRef.current = true;
+      setIsScreenSharing(true);
+      localStreamRef.current = combined;
+      setLocalStream(combined);
+
+      if (meeting.activeStageMode !== 'grid') {
+        void updateMeetingControls(meeting.meetingId, pinAuthProof, {
+          activeStageMode: 'grid'
+        }).catch(() => {});
+      }
+
+      // Ensure student tiles show the teacher's video feed while screen sharing
+      void updateParticipantState(meeting.meetingId, participantId, {
+        camOff: false
+      }).catch(() => {});
+
+      await syncStreamWithPeers(combined, { isScreen: true });
+      broadcastScreenShareMeta(true);
+      showToast('Sharing your screen with the class!', 'success');
+    } catch (err) {
+      const name = (err as { name?: string })?.name || '';
+      if (name !== 'NotAllowedError' && name !== 'AbortError') {
+        showToast('Could not start screen share.', 'error');
+      }
+    }
+  };
 
   // Register participant & subscribe to meeting state
   useEffect(() => {
@@ -426,7 +810,60 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     });
 
     const unsubParticipants = subscribeParticipants(initialMeeting.meetingId, (rows) => {
-      setParticipants(rows as unknown as ParticipantItem[]);
+      const list = rows as unknown as ParticipantItem[];
+      setParticipants(list);
+
+      const waitingList = list.filter((p) => p.lobbyStatus === 'waiting');
+      const admittedList = list.filter((p) => p.lobbyStatus === 'admitted');
+
+      if (!participantsInitializedRef.current) {
+        if (list.length > 0) {
+          participantsInitializedRef.current = true;
+          waitingList.forEach((w) => seenWaitingIdsRef.current.add(w.participantId));
+          admittedList.forEach((a) => seenAdmittedIdsRef.current.add(a.participantId));
+        }
+        return;
+      }
+
+      // Detect newly entered waiting-room participants (for teacher admission)
+      const newWaiting: ParticipantItem[] = [];
+      waitingList.forEach((w) => {
+        if (!seenWaitingIdsRef.current.has(w.participantId)) {
+          seenWaitingIdsRef.current.add(w.participantId);
+          if (w.participantId !== participantId) {
+            newWaiting.push(w);
+          }
+        }
+      });
+
+      // Detect newly admitted / joined participants
+      const newAdmitted: ParticipantItem[] = [];
+      admittedList.forEach((a) => {
+        if (!seenAdmittedIdsRef.current.has(a.participantId)) {
+          seenAdmittedIdsRef.current.add(a.participantId);
+          if (a.participantId !== participantId) {
+            newAdmitted.push(a);
+          }
+        }
+      });
+
+      if (newWaiting.length > 0 && role === 'teacher') {
+        if (notifSoundEnabledRef.current) {
+          playMeetNotificationSound('admit-request', notifVolumeRef.current);
+        }
+        if (notifToastEnabledRef.current) {
+          const names = newWaiting.map((w) => w.name).join(', ');
+          showToast(`${names} entered waiting room to be admitted.`, 'info');
+        }
+      } else if (newAdmitted.length > 0) {
+        if (notifSoundEnabledRef.current) {
+          playMeetNotificationSound('participant-joined', notifVolumeRef.current);
+        }
+        if (notifToastEnabledRef.current) {
+          const names = newAdmitted.map((a) => a.name).join(', ');
+          showToast(`${names} joined the live class.`, 'success');
+        }
+      }
     });
 
     const unsubChat = subscribeMeetingChat(initialMeeting.meetingId, setChatMessages);
@@ -459,6 +896,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     if (role === 'student' && meeting.muteAllCounter > prevMuteCounterRef.current) {
       prevMuteCounterRef.current = meeting.muteAllCounter;
       setMicMuted(true);
+      rawStreamRef.current?.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
       localStreamRef.current?.getAudioTracks().forEach((t) => {
         t.enabled = false;
       });
@@ -483,9 +923,55 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     return () => clearInterval(timer);
   }, [isAdmitted, meeting.meetingId, participantId]);
 
-  // WebRTC Peer Signaling
+  // WebRTC Peer Signaling with Perfect Negotiation + ICE Queuing + Auto-Recovery
   useEffect(() => {
     if (!isAdmitted) return;
+
+    const isPolitePeer = (remoteId: string) => participantId > remoteId;
+
+    const flushPendingIce = async (remoteId: string, pc: RTCPeerConnection) => {
+      const queued = pendingIceRef.current.get(remoteId);
+      if (!queued || queued.length === 0 || !pc.remoteDescription?.type) return;
+      pendingIceRef.current.delete(remoteId);
+      for (const candidate of queued) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidate));
+        } catch {
+          // Ignore stale ICE candidate
+        }
+      }
+    };
+
+    const attachDataChannel = (remoteId: string, dc: RTCDataChannel) => {
+      dataChannelsRef.current.set(remoteId, dc);
+      dc.onopen = () => {
+        if (role === 'teacher' && isScreenSharingRef.current) {
+          try {
+            dc.send(JSON.stringify({ type: 'screen-share', active: true }));
+          } catch {
+            // Ignore
+          }
+        }
+      };
+      dc.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data || '')) as {
+            type?: string;
+            active?: boolean;
+          };
+          if (parsed.type === 'screen-share') {
+            setRemoteScreenSharing((prev) => ({ ...prev, [remoteId]: Boolean(parsed.active) }));
+          }
+        } catch {
+          // Ignore malformed channel message
+        }
+      };
+      dc.onclose = () => {
+        if (dataChannelsRef.current.get(remoteId) === dc) {
+          dataChannelsRef.current.delete(remoteId);
+        }
+      };
+    };
 
     const getOrCreatePeer = (remoteId: string, initiator: boolean) => {
       let pc = peersRef.current.get(remoteId);
@@ -494,9 +980,25 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       pc = new RTCPeerConnection(ICE_CONFIG);
       peersRef.current.set(remoteId, pc);
 
+      if (initiator) {
+        try {
+          const dc = pc.createDataChannel('room-meta', { ordered: true });
+          attachDataChannel(remoteId, dc);
+        } catch {
+          // Ignore DataChannel creation error
+        }
+      } else {
+        pc.ondatachannel = (ev) => {
+          attachDataChannel(remoteId, ev.channel);
+        };
+      }
+
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach((track) => {
-          pc?.addTrack(track, localStreamRef.current!);
+          const sender = pc?.addTrack(track, localStreamRef.current!);
+          if (sender) {
+            void tuneSenderParams(sender, isScreenSharingRef.current);
+          }
         });
       }
 
@@ -520,7 +1022,46 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       };
 
       pc.oniceconnectionstatechange = () => {
-        if (pc?.iceConnectionState === 'failed' || pc?.iceConnectionState === 'closed') {
+        const existingTimer = iceRestartTimersRef.current.get(remoteId);
+        if (existingTimer) {
+          window.clearTimeout(existingTimer);
+          iceRestartTimersRef.current.delete(remoteId);
+        }
+
+        if (!pc || pc.signalingState === 'closed') return;
+
+        if (pc.iceConnectionState === 'disconnected') {
+          const tId = window.setTimeout(() => {
+            if (pc && pc.iceConnectionState === 'disconnected' && pc.signalingState !== 'closed') {
+              try {
+                pc.restartIce?.();
+              } catch {
+                // Ignore restartIce unsupported
+              }
+            }
+          }, 1500);
+          iceRestartTimersRef.current.set(remoteId, tId);
+        } else if (pc.iceConnectionState === 'failed') {
+          pc.close();
+          peersRef.current.delete(remoteId);
+          pendingIceRef.current.delete(remoteId);
+          setRemoteStreams((prev) => {
+            if (!prev[remoteId]) return prev;
+            const next = { ...prev };
+            delete next[remoteId];
+            return next;
+          });
+          setRemoteScreenSharing((prev) => {
+            if (!prev[remoteId]) return prev;
+            const next = { ...prev };
+            delete next[remoteId];
+            return next;
+          });
+          // Re-initiate connection smoothly if still in room
+          if (participantId < remoteId) {
+            getOrCreatePeer(remoteId, true);
+          }
+        } else if (pc.iceConnectionState === 'closed') {
           setRemoteStreams((prev) => {
             if (!prev[remoteId]) return prev;
             const next = { ...prev };
@@ -533,8 +1074,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       if (initiator) {
         void (async () => {
           try {
-            const offer = await pc.createOffer();
-            await pc.setLocalDescription(offer);
+            makingOfferRef.current.set(remoteId, true);
+            const offer = await pc!.createOffer();
+            await pc!.setLocalDescription(offer);
             await sendWebRtcSignal({
               meetingId: meeting.meetingId,
               fromId: participantId,
@@ -544,6 +1086,8 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             });
           } catch {
             // Ignore negotiation race
+          } finally {
+            makingOfferRef.current.set(remoteId, false);
           }
         })();
       }
@@ -555,7 +1099,16 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       try {
         const pc = getOrCreatePeer(sig.fromId, false);
         if (sig.type === 'offer') {
+          const offerCollision =
+            Boolean(makingOfferRef.current.get(sig.fromId)) || pc.signalingState !== 'stable';
+          if (offerCollision && !isPolitePeer(sig.fromId)) {
+            return;
+          }
+          if (offerCollision && isPolitePeer(sig.fromId)) {
+            await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+          }
           await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
+          await flushPendingIce(sig.fromId, pc);
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           await sendWebRtcSignal({
@@ -566,9 +1119,19 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             payload: JSON.stringify(answer)
           });
         } else if (sig.type === 'answer') {
-          await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
+          if (pc.signalingState === 'have-local-offer') {
+            await pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(sig.payload)));
+            await flushPendingIce(sig.fromId, pc);
+          }
         } else if (sig.type === 'ice') {
-          await pc.addIceCandidate(new RTCIceCandidate(JSON.parse(sig.payload)));
+          const candidateInit = JSON.parse(sig.payload) as RTCIceCandidateInit;
+          if (!pc.remoteDescription || !pc.remoteDescription.type) {
+            const list = pendingIceRef.current.get(sig.fromId) || [];
+            list.push(candidateInit);
+            pendingIceRef.current.set(sig.fromId, list);
+          } else {
+            await pc.addIceCandidate(new RTCIceCandidate(candidateInit));
+          }
         }
       } catch {
         // Ignore stale signaling
@@ -586,7 +1149,16 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       if (!activeIds.has(remoteId)) {
         pc.close();
         peersRef.current.delete(remoteId);
+        pendingIceRef.current.delete(remoteId);
+        dataChannelsRef.current.get(remoteId)?.close();
+        dataChannelsRef.current.delete(remoteId);
         setRemoteStreams((prev) => {
+          if (!prev[remoteId]) return prev;
+          const next = { ...prev };
+          delete next[remoteId];
+          return next;
+        });
+        setRemoteScreenSharing((prev) => {
           if (!prev[remoteId]) return prev;
           const next = { ...prev };
           delete next[remoteId];
@@ -605,9 +1177,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       });
 
     return () => unsubSignals();
-  }, [isAdmitted, meeting.meetingId, participantId, participants]);
+  }, [isAdmitted, meeting.meetingId, participantId, participants, role, tuneSenderParams]);
 
-  // Konva Whiteboard setup & sync
+  // Konva Whiteboard setup & sync (uses refs for tool/color/sizes so stage never flickers)
   useEffect(() => {
     if (meeting.activeStageMode !== 'whiteboard' || !whiteboardContainerRef.current) {
       konvaStageRef.current?.destroy();
@@ -630,15 +1202,16 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     let activeLine: Konva.Line | null = null;
 
     stage.on('mousedown touchstart', () => {
-      if (!canDrawOnBoard) return;
+      if (!canDrawOnBoardRef.current) return;
       const pos = stage.getPointerPosition();
       if (!pos) return;
       isDrawing = true;
+      const tool = wbToolRef.current;
       activeStroke = {
         id: `st_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        tool: wbTool,
-        color: wbTool === 'eraser' ? '#ffffff' : wbColor,
-        strokeWidth: wbTool === 'eraser' ? 18 : 3,
+        tool,
+        color: tool === 'eraser' ? '#ffffff' : wbColorRef.current,
+        strokeWidth: tool === 'eraser' ? wbEraserSizeRef.current : wbPenSizeRef.current,
         points: [pos.x, pos.y],
         authorId: participantId
       };
@@ -677,21 +1250,27 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
     stage.on('mouseup touchend', finishStroke);
 
+    const resizeObs =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (!whiteboardContainerRef.current) return;
+            const nextW = Math.max(320, whiteboardContainerRef.current.clientWidth);
+            const nextH = Math.max(280, whiteboardContainerRef.current.clientHeight);
+            stage.size({ width: nextW, height: nextH });
+            layer.batchDraw();
+          })
+        : null;
+    if (resizeObs) {
+      resizeObs.observe(container);
+    }
+
     return () => {
+      resizeObs?.disconnect();
       stage.destroy();
       konvaStageRef.current = null;
       konvaLayerRef.current = null;
     };
-  }, [
-    meeting.activeStageMode,
-    meeting.meetingId,
-    canDrawOnBoard,
-    wbColor,
-    wbTool,
-    participantId,
-    role,
-    pinAuthProof
-  ]);
+  }, [meeting.activeStageMode, meeting.meetingId, participantId, role, pinAuthProof]);
 
   useEffect(() => {
     const layer = konvaLayerRef.current;
@@ -713,7 +1292,6 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   const toggleMic = async () => {
     const nextMuted = !micMuted;
-    // If unmuting and we don't have an audio track yet, actively request mic permission on click
     if (!nextMuted && (!rawStreamRef.current || rawStreamRef.current.getAudioTracks().length === 0)) {
       micMutedRef.current = false;
       setMicMuted(false);
@@ -746,7 +1324,6 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   const toggleCam = async () => {
     const nextCamOff = !camOff;
-    // If turning camera on and we don't have a video track yet, actively request camera permission on click
     if (!nextCamOff && (!rawStreamRef.current || rawStreamRef.current.getVideoTracks().length === 0)) {
       camOffRef.current = false;
       setCamOff(false);
@@ -769,12 +1346,14 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     rawStreamRef.current?.getVideoTracks().forEach((t) => {
       t.enabled = !nextCamOff;
     });
-    localStreamRef.current?.getVideoTracks().forEach((t) => {
-      t.enabled = !nextCamOff;
-    });
-    void updateParticipantState(meeting.meetingId, participantId, { camOff: nextCamOff }).catch(
-      () => {}
-    );
+    if (!isScreenSharingRef.current) {
+      localStreamRef.current?.getVideoTracks().forEach((t) => {
+        t.enabled = !nextCamOff;
+      });
+    }
+    void updateParticipantState(meeting.meetingId, participantId, {
+      camOff: isScreenSharingRef.current ? false : nextCamOff
+    }).catch(() => {});
   };
 
   const toggleHand = () => {
@@ -795,6 +1374,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   };
 
   const handleLeaveOrEnd = async () => {
+    if (isScreenSharingRef.current) {
+      stopScreenShare();
+    }
     if (role === 'teacher') {
       const summary = await buildMeetingAttendanceSummary({
         meeting: { ...meeting, endedAt: Date.now() },
@@ -896,6 +1478,17 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
           <button
             type="button"
+            onClick={() => setShowSettingsModal(true)}
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold flex items-center space-x-1.5 transition"
+            title="Meet Settings"
+            aria-label="Open Meet Settings"
+          >
+            <Settings className="w-3.5 h-3.5 text-indigo-400" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => void handleLeaveOrEnd()}
             className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-extrabold flex items-center space-x-1.5"
           >
@@ -917,7 +1510,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => void requestMediaPermissions({ wantAudio: true, wantVideo: true, userInitiated: true })}
+                onClick={() =>
+                  void requestMediaPermissions({ wantAudio: true, wantVideo: true, userInitiated: true })
+                }
                 className="px-3 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shrink-0 transition"
               >
                 Allow Camera &amp; Mic
@@ -927,38 +1522,125 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
           {meeting.activeStageMode === 'whiteboard' ? (
             <div className="flex-1 bg-white rounded-2xl overflow-hidden flex flex-col text-slate-900">
-              <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-bold text-slate-700">
                   Interactive Classroom Whiteboard
                   {!canDrawOnBoard && ' (View Only)'}
                 </span>
                 {canDrawOnBoard && (
-                  <div className="flex items-center space-x-2">
-                    {['#1e293b', '#4f46e5', '#dc2626', '#16a34a'].map((c) => (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {/* Pen Tool & Colors */}
+                    <div className="flex items-center space-x-1.5 bg-white px-2 py-1 rounded-lg border border-slate-200">
                       <button
-                        key={c}
+                        type="button"
+                        onClick={() => setWbTool('pen')}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold flex items-center space-x-1 ${
+                          wbTool === 'pen' ? 'bg-indigo-600 text-white' : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <PenTool className="w-3 h-3" />
+                        <span>Pen</span>
+                      </button>
+                      {['#1e293b', '#4f46e5', '#dc2626', '#16a34a', '#d97706'].map((c) => (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => {
+                            setWbTool('pen');
+                            setWbColor(c);
+                          }}
+                          className={`w-4 h-4 rounded-full border-2 transition ${
+                            wbTool === 'pen' && wbColor === c
+                              ? 'border-slate-900 scale-110'
+                              : 'border-white shadow-sm'
+                          }`}
+                          style={{ backgroundColor: c }}
+                          aria-label={`Select color ${c}`}
+                        />
+                      ))}
+                      <div className="h-4 w-px bg-slate-200 mx-0.5" />
+                      {PEN_SIZES.map((sz) => (
+                        <button
+                          key={sz.value}
+                          type="button"
+                          onClick={() => {
+                            setWbTool('pen');
+                            setWbPenSize(sz.value);
+                          }}
+                          title={`Pen size ${sz.label} (${sz.value}px)`}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold flex items-center space-x-1 transition ${
+                            wbTool === 'pen' && wbPenSize === sz.value
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          <span
+                            className="inline-block rounded-full bg-current"
+                            style={{
+                              width: Math.min(10, Math.max(3, sz.value)),
+                              height: Math.min(10, Math.max(3, sz.value))
+                            }}
+                          />
+                          <span>{sz.value}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Eraser Tool & Sizes */}
+                    <div className="flex items-center space-x-1 bg-white px-2 py-1 rounded-lg border border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => setWbTool('eraser')}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold flex items-center space-x-1 ${
+                          wbTool === 'eraser'
+                            ? 'bg-slate-900 text-white'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Eraser className="w-3 h-3" />
+                        <span>Eraser</span>
+                      </button>
+                      {ERASER_SIZES.map((sz) => (
+                        <button
+                          key={sz.value}
+                          type="button"
+                          onClick={() => {
+                            setWbTool('eraser');
+                            setWbEraserSize(sz.value);
+                          }}
+                          title={`Eraser size ${sz.label} (${sz.value}px)`}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition ${
+                            wbTool === 'eraser' && wbEraserSize === sz.value
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          {sz.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Undo / Clear */}
+                    {strokes.length > 0 && (
+                      <button
                         type="button"
                         onClick={() => {
-                          setWbTool('pen');
-                          setWbColor(c);
+                          const next = strokes.slice(0, -1);
+                          setStrokes(next);
+                          void saveWhiteboardStrokes(
+                            meeting.meetingId,
+                            next,
+                            role === 'teacher' ? pinAuthProof : undefined
+                          );
                         }}
-                        className={`w-5 h-5 rounded-full border-2 ${
-                          wbTool === 'pen' && wbColor === c
-                            ? 'border-slate-900 scale-110'
-                            : 'border-white'
-                        }`}
-                        style={{ backgroundColor: c }}
-                      />
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => setWbTool('eraser')}
-                      className={`px-2 py-1 rounded text-[11px] font-bold ${
-                        wbTool === 'eraser' ? 'bg-slate-800 text-white' : 'bg-white text-slate-700'
-                      }`}
-                    >
-                      Eraser
-                    </button>
+                        className="px-2 py-1 rounded-lg text-[11px] font-bold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 flex items-center space-x-1"
+                        title="Undo last stroke"
+                      >
+                        <Undo2 className="w-3 h-3" />
+                        <span>Undo</span>
+                      </button>
+                    )}
+
                     {role === 'teacher' && (
                       <button
                         type="button"
@@ -966,7 +1648,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                           setStrokes([]);
                           void saveWhiteboardStrokes(meeting.meetingId, [], pinAuthProof);
                         }}
-                        className="px-2 py-1 rounded text-[11px] font-bold bg-rose-100 text-rose-700 flex items-center space-x-1"
+                        className="px-2 py-1 rounded-lg text-[11px] font-bold bg-rose-100 text-rose-700 hover:bg-rose-200 flex items-center space-x-1"
                       >
                         <Trash2 className="w-3 h-3" />
                         <span>Clear</span>
@@ -978,13 +1660,15 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               <div ref={whiteboardContainerRef} className="flex-1 w-full h-full cursor-crosshair" />
             </div>
           ) : (
-            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 overflow-y-auto">
+            <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 overflow-y-auto content-start">
               {/* Self tile */}
               <div
-                className={`relative rounded-2xl overflow-hidden min-h-[180px] flex items-center justify-center border transition-colors ${
-                  cameraBg === 'translucent' && !camOff && hasVideoTrack
-                    ? 'bg-white/10 backdrop-blur-md border-white/30 shadow-lg shadow-indigo-500/10'
-                    : 'bg-slate-900 border-slate-800'
+                className={`relative rounded-2xl overflow-hidden flex items-center justify-center border transition-colors ${
+                  isScreenSharing
+                    ? 'col-span-full min-h-[280px] sm:min-h-[380px] bg-slate-950 border-indigo-500/60 shadow-xl'
+                    : cameraBg === 'translucent' && !camOff && hasVideoTrack
+                      ? 'min-h-[180px] bg-white/10 backdrop-blur-xl border-white/30 shadow-lg shadow-indigo-500/10'
+                      : 'min-h-[180px] bg-slate-900 border-slate-800'
                 }`}
               >
                 <video
@@ -992,13 +1676,13 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   autoPlay
                   muted
                   playsInline
-                  className={`w-full h-full object-cover transition-transform ${
-                    mirrorMode === 'self' ? 'scale-x-[-1]' : 'scale-x-100'
-                  } ${cameraBg === 'translucent' ? 'opacity-90' : ''} ${
-                    camOff || !hasVideoTrack ? 'hidden' : ''
-                  }`}
+                  className={`w-full h-full transition-transform ${
+                    isScreenSharing ? 'object-contain' : 'object-cover'
+                  } ${
+                    !isScreenSharing && mirrorMode === 'self' ? 'scale-x-[-1]' : 'scale-x-100'
+                  } ${!isScreenSharing && (camOff || !hasVideoTrack) ? 'hidden' : ''}`}
                 />
-                {(camOff || !hasVideoTrack) && (
+                {!isScreenSharing && (camOff || !hasVideoTrack) && (
                   <div className="flex flex-col items-center space-y-2">
                     <div className="w-14 h-14 rounded-full bg-indigo-600/30 text-indigo-300 flex items-center justify-center font-extrabold text-xl">
                       {participantName.charAt(0).toUpperCase()}
@@ -1010,19 +1694,30 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     )}
                   </div>
                 )}
-                {(cameraBg !== 'none' || mirrorMode !== 'self') && !camOff && hasVideoTrack && (
-                  <div className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-slate-950/65 backdrop-blur-sm border border-white/15 text-[10px] font-semibold text-indigo-200 flex items-center space-x-1">
-                    <Sparkles className="w-3 h-3 text-indigo-400" />
-                    <span>
-                      {CAMERA_BACKGROUND_PRESETS.find((b) => b.id === cameraBg)?.label || 'Original'}
-                      {mirrorMode === 'all'
-                        ? ' · Mirror All'
-                        : mirrorMode === 'none'
-                          ? ' · True View'
-                          : ''}
-                    </span>
+
+                {isScreenSharing ? (
+                  <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-indigo-600/90 text-white text-[11px] font-bold flex items-center space-x-1.5 shadow">
+                    <MonitorUp className="w-3.5 h-3.5" />
+                    <span>Presenting Screen</span>
                   </div>
+                ) : (
+                  (cameraBg !== 'none' || mirrorMode !== 'self') &&
+                  !camOff &&
+                  hasVideoTrack && (
+                    <div className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-slate-950/65 backdrop-blur-sm border border-white/15 text-[10px] font-semibold text-indigo-200 flex items-center space-x-1">
+                      <Sparkles className="w-3 h-3 text-indigo-400" />
+                      <span>
+                        {CAMERA_BACKGROUND_PRESETS.find((b) => b.id === cameraBg)?.label || 'Original'}
+                        {mirrorMode === 'all'
+                          ? ' · Mirror All'
+                          : mirrorMode === 'none'
+                            ? ' · True View'
+                            : ''}
+                      </span>
+                    </div>
+                  )
                 )}
+
                 <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-semibold flex items-center space-x-1.5">
                   <span>
                     {participantName} (You{role === 'teacher' ? ' · Host' : ''})
@@ -1039,13 +1734,15 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     key={p.participantId}
                     participant={p}
                     stream={remoteStreams[p.participantId]}
+                    isPresentingScreen={Boolean(remoteScreenSharing[p.participantId])}
+                    speakerDeviceId={selectedSpeakerId}
                   />
                 ))}
             </div>
           )}
 
           {/* Bottom Media Controls */}
-          <div className="relative flex flex-wrap items-center justify-center gap-2.5 py-1">
+          <div className="relative flex flex-wrap items-center justify-center gap-2 sm:gap-2.5 py-1">
             {showCameraEffects && (
               <div className="absolute bottom-full mb-2.5 left-1/2 -translate-x-1/2 w-[min(94vw,26rem)] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-4 space-y-3.5 z-30">
                 <div className="flex items-center justify-between">
@@ -1055,7 +1752,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                       <span>Camera Mirror &amp; Backgrounds</span>
                     </h3>
                     <p className="text-[10px] text-slate-400">
-                      Applies strictly to your camera view (not the app)
+                      Applies strictly to the background behind you (not the app)
                     </p>
                   </div>
                   <button
@@ -1182,8 +1879,29 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               title="Select Camera Mirror View & Camera Backgrounds"
             >
               <Sparkles className="w-4 h-4" />
-              <span className="hidden sm:inline">Mirror &amp; Bg</span>
+              <span>BG &amp; Mirror</span>
             </button>
+            {role === 'teacher' && (
+              <button
+                type="button"
+                onClick={() => void toggleScreenShare()}
+                className={`px-3.5 py-3 rounded-2xl text-xs font-bold flex items-center space-x-1.5 transition ${
+                  isScreenSharing
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                }`}
+                title={isScreenSharing ? 'Stop Sharing Screen' : 'Share Screen'}
+              >
+                {isScreenSharing ? (
+                  <MonitorOff className="w-4 h-4" />
+                ) : (
+                  <MonitorUp className="w-4 h-4" />
+                )}
+                <span className="hidden sm:inline">
+                  {isScreenSharing ? 'Stop Share' : 'Share Screen'}
+                </span>
+              </button>
+            )}
             {role === 'student' && (
               <button
                 type="button"
@@ -1211,6 +1929,15 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 Mute All
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className="p-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
+              title="Audio, Video, Volume & Meet Settings"
+              aria-label="Open Meet Settings"
+            >
+              <Settings className="w-5 h-5" />
+            </button>
           </div>
         </div>
 
@@ -1313,8 +2040,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
                 {role === 'teacher' && waitingStudents.length > 0 && (
                   <div className="space-y-2">
-                    <p className="text-[11px] font-bold text-amber-400 uppercase">
-                      Waiting Room ({waitingStudents.length})
+                    <p className="text-[11px] font-bold text-amber-400 uppercase flex items-center space-x-1.5">
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>Waiting Room ({waitingStudents.length})</span>
                     </p>
                     {waitingStudents.map((w) => (
                       <div
@@ -1622,6 +2350,72 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           </aside>
         )}
       </div>
+
+      {/* Meet Settings Modal (Teacher & Student) */}
+      <MeetSettingsModal
+        open={showSettingsModal}
+        role={role}
+        meeting={meeting}
+        onClose={() => setShowSettingsModal(false)}
+        cameras={cameras}
+        mics={mics}
+        speakers={speakers}
+        selectedCameraId={selectedCameraId}
+        selectedMicId={selectedMicId}
+        selectedSpeakerId={selectedSpeakerId}
+        onChangeCameraId={(id) => {
+          setSelectedCameraId(id);
+          void requestMediaPermissions({ cameraId: id, wantAudio: true, wantVideo: true });
+        }}
+        onChangeMicId={(id) => {
+          setSelectedMicId(id);
+          void requestMediaPermissions({ micId: id, wantAudio: true, wantVideo: !camOff });
+        }}
+        onChangeSpeakerId={(id) => setSelectedSpeakerId(id)}
+        cameraQuality={cameraQuality}
+        onChangeCameraQuality={(q) => {
+          setCameraQuality(q);
+          cameraQualityRef.current = q;
+          void requestMediaPermissions({ quality: q, wantAudio: true, wantVideo: !camOff });
+        }}
+        noiseSuppression={noiseSuppression}
+        onToggleNoiseSuppression={(val) => {
+          setNoiseSuppression(val);
+          void requestMediaPermissions({ noiseSupp: val, wantAudio: true, wantVideo: !camOff });
+        }}
+        lowLatencyMode={lowLatencyMode}
+        onToggleLowLatencyMode={(val) => {
+          setLowLatencyMode(val);
+          lowLatencyModeRef.current = val;
+          peersRef.current.forEach((pc) => {
+            pc.getSenders().forEach((s) => void tuneSenderParams(s, isScreenSharingRef.current));
+          });
+        }}
+        onReconnectMedia={() => {
+          void requestMediaPermissions({ wantAudio: true, wantVideo: true, userInitiated: true });
+        }}
+        notifSoundEnabled={notifSoundEnabled}
+        onToggleNotifSound={(val) => setNotifSoundEnabled(val)}
+        notifVolume={notifVolume}
+        onChangeNotifVolume={(val) => setNotifVolume(val)}
+        notifToastEnabled={notifToastEnabled}
+        onToggleNotifToast={(val) => setNotifToastEnabled(val)}
+        onTestSound={() => {
+          unlockMeetAudio();
+          playMeetNotificationSound('admit-request', notifVolume || 0.7);
+        }}
+        mirrorMode={mirrorMode}
+        onChangeMirrorMode={setMirrorMode}
+        cameraBg={cameraBg}
+        onChangeCameraBg={setCameraBg}
+        onUpdateHostSetting={
+          role === 'teacher'
+            ? (patch) => {
+                void updateMeetingControls(meeting.meetingId, pinAuthProof, patch);
+              }
+            : undefined
+        }
+      />
     </div>
   );
 };
@@ -1629,29 +2423,57 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 const RemoteParticipantTile: React.FC<{
   participant: ParticipantItem;
   stream?: MediaStream;
-}> = ({ participant, stream }) => {
+  isPresentingScreen?: boolean;
+  speakerDeviceId?: string;
+}> = ({ participant, stream, isPresentingScreen = false, speakerDeviceId = '' }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
-      void videoRef.current.play().catch(() => {});
+    const el = videoRef.current;
+    if (el && stream) {
+      el.srcObject = stream;
+      void el.play().catch(() => {});
     }
   }, [stream]);
 
+  useEffect(() => {
+    const el = videoRef.current as (HTMLVideoElement & {
+      setSinkId?: (id: string) => Promise<void>;
+    }) | null;
+    if (el && speakerDeviceId && typeof el.setSinkId === 'function') {
+      void el.setSinkId(speakerDeviceId).catch(() => {});
+    }
+  }, [speakerDeviceId, stream]);
+
   return (
-    <div className="relative bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden min-h-[180px] flex items-center justify-center">
+    <div
+      className={`relative border rounded-2xl overflow-hidden flex items-center justify-center ${
+        isPresentingScreen
+          ? 'col-span-full min-h-[280px] sm:min-h-[380px] bg-slate-950 border-indigo-500/60 shadow-xl'
+          : 'min-h-[180px] bg-slate-900 border-slate-800'
+      }`}
+    >
       {stream && (
         <video
           ref={videoRef}
           autoPlay
           playsInline
-          className={participant.camOff ? 'w-0 h-0 opacity-0 pointer-events-none absolute' : 'w-full h-full object-cover'}
+          className={
+            participant.camOff && !isPresentingScreen
+              ? 'w-0 h-0 opacity-0 pointer-events-none absolute'
+              : `w-full h-full ${isPresentingScreen ? 'object-contain' : 'object-cover'}`
+          }
         />
       )}
-      {(!stream || participant.camOff) && (
+      {(!stream || (participant.camOff && !isPresentingScreen)) && (
         <div className="w-14 h-14 rounded-full bg-slate-800 text-slate-300 flex items-center justify-center font-extrabold text-xl">
           {(participant.name || 'U').charAt(0).toUpperCase()}
+        </div>
+      )}
+      {isPresentingScreen && (
+        <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-indigo-600/90 text-white text-[11px] font-bold flex items-center space-x-1.5 shadow">
+          <MonitorUp className="w-3.5 h-3.5" />
+          <span>{participant.name} is presenting screen</span>
         </div>
       )}
       <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-semibold flex items-center space-x-1.5">

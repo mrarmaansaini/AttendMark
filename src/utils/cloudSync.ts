@@ -70,7 +70,7 @@ function truncate(val: string | undefined | null, max: number): string {
 }
 
 function sanitizeProfileForCloud(profile: TeacherProfile) {
-  const sanitized: Record<string, unknown> = {
+  return {
     fullName: truncate(profile.fullName || 'Teacher', 120) || 'Teacher',
     email: truncate(normalizeTeacherEmail(profile.email), 160),
     phoneE164: truncate(profile.phoneE164, 32),
@@ -81,17 +81,8 @@ function sanitizeProfileForCloud(profile: TeacherProfile) {
       typeof profile.lowAttendanceThreshold === 'number' &&
       !Number.isNaN(profile.lowAttendanceThreshold)
         ? Math.min(100, Math.max(0, profile.lowAttendanceThreshold))
-        : 75,
-    emailVerified: Boolean(profile.emailVerified),
-    phoneVerified: Boolean(profile.phoneVerified)
+        : 75
   };
-  if (typeof profile.emailVerifiedAt === 'number' && Number.isFinite(profile.emailVerifiedAt)) {
-    sanitized.emailVerifiedAt = profile.emailVerifiedAt;
-  }
-  if (typeof profile.phoneVerifiedAt === 'number' && Number.isFinite(profile.phoneVerifiedAt)) {
-    sanitized.phoneVerifiedAt = profile.phoneVerifiedAt;
-  }
-  return sanitized;
 }
 
 function buildWorkspaceDocumentData(
@@ -274,7 +265,7 @@ export async function prepareTeacherAuthForVerification(
     throw new Error('Please choose a Teacher Password / PIN of at least 6 characters.');
   }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    throw new Error('An internet connection is required to verify your Email ID and Phone Number.');
+    throw new Error('An internet connection is required to verify your Email ID.');
   }
 
   const emailHash = await hashTeacherEmail(email);
@@ -567,16 +558,12 @@ export async function connectCloudWorkspace(params: {
   const authEmailVerified =
     Boolean(auth.currentUser?.emailVerified) &&
     auth.currentUser?.email?.toLowerCase() === cleanEmail;
-  const authPhoneMatched =
-    Boolean(auth.currentUser?.phoneNumber) &&
-    Boolean(remoteProfile.phoneE164) &&
-    auth.currentUser?.phoneNumber === remoteProfile.phoneE164;
 
   const hydrated = ensureDbIntegrity({
     profile: {
       fullName: remoteProfile.fullName || 'Teacher',
       email: cleanEmail,
-      phoneE164: remoteProfile.phoneE164 || auth.currentUser?.phoneNumber || '',
+      phoneE164: remoteProfile.phoneE164 || '',
       schoolName: remoteProfile.schoolName || '',
       designation: remoteProfile.designation || '',
       preferredWhatsAppApp: remoteProfile.preferredWhatsAppApp || 'com.whatsapp',
@@ -587,7 +574,7 @@ export async function connectCloudWorkspace(params: {
           ? remoteProfile.lowAttendanceThreshold
           : 75,
       emailVerified: Boolean(remoteProfile.emailVerified) || authEmailVerified,
-      phoneVerified: Boolean(remoteProfile.phoneVerified) || authPhoneMatched,
+      phoneVerified: Boolean(remoteProfile.phoneVerified),
       emailVerifiedAt:
         typeof remoteProfile.emailVerifiedAt === 'number'
           ? remoteProfile.emailVerifiedAt
@@ -677,8 +664,13 @@ export async function pushWorkspaceToCloud(
   const authProof = options?.previousPinHash !== undefined ? options.previousPinHash : currentPinHash;
 
   if (!WORKSPACE_CODE_REGEX.test(workspaceCode)) {
-    const idxSnap = await getDoc(doc(firestore, 'teacherIndex', emailHash));
-    if (idxSnap.exists() && WORKSPACE_CODE_REGEX.test(String(idxSnap.data().workspaceCode || ''))) {
+    let idxSnap = null;
+    try {
+      idxSnap = await getDoc(doc(firestore, 'teacherIndex', emailHash));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `teacherIndex/${emailHash}`);
+    }
+    if (idxSnap && idxSnap.exists() && WORKSPACE_CODE_REGEX.test(String(idxSnap.data().workspaceCode || ''))) {
       workspaceCode = normalizeWorkspaceCode(String(idxSnap.data().workspaceCode));
     } else {
       const reg = await registerCloudWorkspace(db);
@@ -688,7 +680,23 @@ export async function pushWorkspaceToCloud(
 
   const wsRef = doc(firestore, 'workspaces', workspaceCode);
   const idxRef = doc(firestore, 'teacherIndex', emailHash);
-  const existingWs = await getDoc(wsRef);
+  let existingWs;
+  try {
+    existingWs = await getDoc(wsRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `workspaces/${workspaceCode}`);
+  }
+
+  if (
+    existingWs.exists() &&
+    existingWs.data().hasPin &&
+    existingWs.data().pinHash !== authProof &&
+    auth.currentUser &&
+    auth.currentUser.email?.toLowerCase() === email &&
+    auth.currentUser.emailVerified
+  ) {
+    await auth.currentUser.getIdToken(true).catch(() => {});
+  }
 
   if (!existingWs.exists()) {
     const wsData = buildWorkspaceDocumentData(
@@ -848,10 +856,6 @@ export function subscribeWorkspace(
       const authEmailVerified =
         Boolean(auth.currentUser?.emailVerified) &&
         auth.currentUser?.email?.toLowerCase() === resolvedEmail;
-      const authPhoneMatched =
-        Boolean(auth.currentUser?.phoneNumber) &&
-        Boolean(remoteProfile.phoneE164) &&
-        auth.currentUser?.phoneNumber === remoteProfile.phoneE164;
 
       const reconstructed = ensureDbIntegrity({
         profile: {
@@ -868,7 +872,7 @@ export function subscribeWorkspace(
               ? remoteProfile.lowAttendanceThreshold
               : 75,
           emailVerified: Boolean(remoteProfile.emailVerified) || authEmailVerified,
-          phoneVerified: Boolean(remoteProfile.phoneVerified) || authPhoneMatched,
+          phoneVerified: Boolean(remoteProfile.phoneVerified),
           emailVerifiedAt:
             typeof remoteProfile.emailVerifiedAt === 'number'
               ? remoteProfile.emailVerifiedAt

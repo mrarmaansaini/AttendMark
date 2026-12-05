@@ -94,9 +94,6 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
     }
 
     const normalizedInputPhone = normalizePhoneNumberE164(phone) || phone.trim();
-    const prevNormalizedPhone =
-      normalizePhoneNumberE164(db.profile.phoneE164) || (db.profile.phoneE164 || '').trim();
-    const phoneChanged = normalizedInputPhone !== prevNormalizedPhone;
     const emailChanged = cleanEmail !== normalizeTeacherEmail(db.profile.email);
 
     onUpdateProfile({
@@ -107,16 +104,9 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
       designation: designation.trim(),
       phoneE164: normalizedInputPhone,
       emailVerified: emailChanged ? false : Boolean(db.profile.emailVerified),
-      emailVerifiedAt: emailChanged ? undefined : db.profile.emailVerifiedAt,
-      phoneVerified: phoneChanged ? false : Boolean(db.profile.phoneVerified),
-      phoneVerifiedAt: phoneChanged ? undefined : db.profile.phoneVerifiedAt
+      emailVerifiedAt: emailChanged ? undefined : db.profile.emailVerifiedAt
     });
-    showToast(
-      phoneChanged
-        ? 'Profile updated! Verify your new phone number with OTP above.'
-        : 'Profile updated and syncing to cloud!',
-      'success'
-    );
+    showToast('Profile updated and syncing to cloud!', 'success');
   };
 
   const handleSavePin = async () => {
@@ -171,11 +161,18 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
           normalized.profile = {
             ...normalized.profile,
             fullName: normalized.profile.fullName || db.profile.fullName,
-            email: isValidTeacherEmail(normalized.profile.email)
-              ? normalized.profile.email
-              : db.profile.email,
+            email: db.profile.workspaceCode && isValidTeacherEmail(db.profile.email)
+              ? db.profile.email
+              : isValidTeacherEmail(normalized.profile.email)
+                ? normalized.profile.email
+                : db.profile.email,
             schoolName: normalized.profile.schoolName || db.profile.schoolName,
-            workspaceCode: db.profile.workspaceCode || normalized.profile.workspaceCode
+            workspaceCode: db.profile.workspaceCode || normalized.profile.workspaceCode,
+            teacherPin: db.profile.workspaceCode
+              ? db.profile.teacherPin || normalized.profile.teacherPin
+              : normalized.profile.teacherPin,
+            emailVerified: Boolean(db.profile.emailVerified || normalized.profile.emailVerified),
+            emailVerifiedAt: db.profile.emailVerifiedAt || normalized.profile.emailVerifiedAt
           };
           if (!isValidTeacherEmail(normalized.profile.email)) {
             showToast('Backup rejected: Teacher Email ID is missing.', 'error');
@@ -203,22 +200,22 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
           ? { label: 'Offline (Cached Locally)', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
           : { label: 'Sync Attention Needed', cls: 'bg-rose-50 text-rose-700 border-rose-200' };
 
-  const bothVerified = Boolean(db.profile.emailVerified && db.profile.phoneVerified);
+  const isEmailVerified = Boolean(db.profile.emailVerified);
 
   return (
     <section className="space-y-6">
-      {/* Account Verification Card (Email ID & Phone OTP) */}
+      {/* Account Verification Card (Email ID) */}
       <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center space-x-3">
             <div
               className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
-                bothVerified
+                isEmailVerified
                   ? 'bg-emerald-100 text-emerald-700'
                   : 'bg-amber-100 text-amber-700'
               }`}
             >
-              {bothVerified ? (
+              {isEmailVerified ? (
                 <ShieldCheck className="w-6 h-6" />
               ) : (
                 <ShieldAlert className="w-6 h-6" />
@@ -226,61 +223,37 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
             </div>
             <div>
               <h3 className="font-bold text-slate-900 text-lg">
-                Account Verification (Email ID &amp; Phone OTP)
+                Account Verification (Email ID)
               </h3>
               <p className="text-xs text-slate-500">
-                {bothVerified
-                  ? 'Your Email ID and Phone Number are verified for authentic teacher access.'
-                  : 'Verify your Email ID and Phone Number by OTP to secure your account.'}
+                {isEmailVerified
+                  ? 'Your Email ID is verified for authentic teacher access.'
+                  : 'Verify your Email ID to secure your account.'}
               </p>
             </div>
           </div>
 
           <span
             className={`px-3 py-1 rounded-xl border text-xs font-bold whitespace-nowrap ${
-              bothVerified
+              isEmailVerified
                 ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                 : 'bg-amber-50 text-amber-800 border-amber-200'
             }`}
           >
-            {bothVerified ? 'Fully Verified' : 'Action Recommended'}
+            {isEmailVerified ? 'Verified' : 'Action Recommended'}
           </span>
         </div>
 
         <VerificationFlowCard
           email={normalizeTeacherEmail(db.profile.email)}
-          phoneE164={phone || db.profile.phoneE164 || ''}
           emailVerified={Boolean(db.profile.emailVerified)}
-          phoneVerified={Boolean(db.profile.phoneVerified)}
           teacherPin={db.profile.teacherPin}
-          allowPhoneEdit={true}
-          containerIdPrefix="settings-profile"
           onEmailVerified={(ts) => {
             onUpdateProfile({
               ...db.profile,
               emailVerified: true,
               emailVerifiedAt: ts
             });
-          }}
-          onPhoneVerified={(verifiedPhone, ts) => {
-            setPhone(verifiedPhone);
-            onUpdateProfile({
-              ...db.profile,
-              phoneE164: verifiedPhone,
-              phoneVerified: true,
-              phoneVerifiedAt: ts
-            });
-          }}
-          onPhoneChanged={(nextPhone) => {
-            setPhone(nextPhone);
-            if (db.profile.phoneVerified && nextPhone !== db.profile.phoneE164) {
-              onUpdateProfile({
-                ...db.profile,
-                phoneE164: nextPhone,
-                phoneVerified: false,
-                phoneVerifiedAt: undefined
-              });
-            }
           }}
           showToast={showToast}
         />
