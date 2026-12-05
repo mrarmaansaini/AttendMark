@@ -12,6 +12,7 @@ import {
   Megaphone,
   Plus,
   RefreshCw,
+  ShieldAlert,
   Trash2,
   UserCog,
   Users,
@@ -900,6 +901,30 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
 
         {/* CONTENT PANELS */}
         <main className="flex-1 min-w-0 pb-20 md:pb-6">
+          {(!db.profile.emailVerified || !db.profile.phoneVerified) && activeTab !== 'profile' && (
+            <div className="mb-5 bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 no-print">
+              <div className="flex items-start space-x-2.5">
+                <ShieldAlert className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                <p className="text-xs font-medium text-indigo-950">
+                  Please verify your{' '}
+                  {!db.profile.emailVerified && !db.profile.phoneVerified
+                    ? 'Email ID and Phone Number'
+                    : !db.profile.emailVerified
+                      ? 'Email ID'
+                      : 'Phone Number'}{' '}
+                  via OTP to complete your teacher account verification.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('profile')}
+                className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shrink-0 transition"
+              >
+                Verify in Settings
+              </button>
+            </div>
+          )}
+
           {!activeClass && activeTab !== 'profile' && (
             <div className="mb-5 bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-center justify-between gap-4">
               <p className="text-xs font-medium text-amber-900">

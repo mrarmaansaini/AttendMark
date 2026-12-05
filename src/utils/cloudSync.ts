@@ -70,7 +70,7 @@ function truncate(val: string | undefined | null, max: number): string {
 }
 
 function sanitizeProfileForCloud(profile: TeacherProfile) {
-  return {
+  const sanitized: Record<string, unknown> = {
     fullName: truncate(profile.fullName || 'Teacher', 120) || 'Teacher',
     email: truncate(normalizeTeacherEmail(profile.email), 160),
     phoneE164: truncate(profile.phoneE164, 32),
@@ -81,8 +81,17 @@ function sanitizeProfileForCloud(profile: TeacherProfile) {
       typeof profile.lowAttendanceThreshold === 'number' &&
       !Number.isNaN(profile.lowAttendanceThreshold)
         ? Math.min(100, Math.max(0, profile.lowAttendanceThreshold))
-        : 75
+        : 75,
+    emailVerified: Boolean(profile.emailVerified),
+    phoneVerified: Boolean(profile.phoneVerified)
   };
+  if (typeof profile.emailVerifiedAt === 'number' && Number.isFinite(profile.emailVerifiedAt)) {
+    sanitized.emailVerifiedAt = profile.emailVerifiedAt;
+  }
+  if (typeof profile.phoneVerifiedAt === 'number' && Number.isFinite(profile.phoneVerifiedAt)) {
+    sanitized.phoneVerifiedAt = profile.phoneVerifiedAt;
+  }
+  return sanitized;
 }
 
 function buildWorkspaceDocumentData(
@@ -260,28 +269,45 @@ async function syncStudentPassesToCloud(
   }
 }
 
-export async function registerCloudWorkspace(db: AttendMarkDb): Promise<{
-  workspaceCode: string;
-  db: AttendMarkDb;
-}> {
-  const email = normalizeTeacherEmail(db.profile.email);
+export async function prepareTeacherAuthForVerification(
+  emailInput: string,
+  pinInput: string
+): Promise<void> {
+  const email = normalizeTeacherEmail(emailInput);
   if (!isValidTeacherEmail(email)) {
-    throw new Error('A valid Teacher Email ID is required for cloud sync.');
+    throw new Error('Please enter a valid Teacher Email ID.');
   }
-
-  const rawPin = (db.profile.teacherPin || '').trim();
+  const rawPin = pinInput.trim();
   if (rawPin.length < 6) {
     throw new Error('Please choose a Teacher Password / PIN of at least 6 characters.');
   }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('An internet connection is required to verify your Email ID and Phone Number.');
+  }
 
-  // Register teacher credentials in Firebase Auth so password reset emails work securely
+  const emailHash = await hashTeacherEmail(email);
+  const indexRef = doc(firestore, 'teacherIndex', emailHash);
+  const existingIndex = await getDoc(indexRef).catch((err) => {
+    handleFirestoreError(err, OperationType.GET, `teacherIndex/${emailHash}`);
+    return null;
+  });
+  if (existingIndex && existingIndex.exists()) {
+    throw new Error(
+      'A cloud workspace already exists for this Teacher Email ID. Please use Sign In instead.'
+    );
+  }
+
+  if (auth.currentUser && auth.currentUser.email?.toLowerCase() === email) {
+    return;
+  }
+
   try {
     await createUserWithEmailAndPassword(auth, email, rawPin);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     if (code === 'auth/operation-not-allowed') {
       throw new Error(
-        'Email/Password Sign-In must be enabled in Firebase Console (Authentication -> Sign-in method -> Email/Password) before creating accounts with email reset support.'
+        'Email/Password Sign-In must be enabled in Firebase Console (Authentication -> Sign-in method -> Email/Password).'
       );
     }
     if (code === 'auth/email-already-in-use') {
@@ -296,6 +322,81 @@ export async function registerCloudWorkspace(db: AttendMarkDb): Promise<{
       throw new Error('Password / PIN must be at least 6 characters.');
     } else {
       throw new Error(formatCloudErrorMessage(err));
+    }
+  }
+}
+
+export async function ensureFirebaseAuthSession(
+  emailInput: string,
+  pinInput?: string
+): Promise<void> {
+  const cleanEmail = normalizeTeacherEmail(emailInput);
+  if (!isValidTeacherEmail(cleanEmail)) {
+    throw new Error('A valid Teacher Email ID is required before verification.');
+  }
+  if (auth.currentUser && auth.currentUser.email?.toLowerCase() === cleanEmail) {
+    return;
+  }
+  const cleanPin = (pinInput || '').trim();
+  if (cleanPin.length < 6) {
+    throw new Error(
+      'Set a Password / PIN (min 6 characters) or sign in online first so OTP verification can authenticate your account.'
+    );
+  }
+  try {
+    await signInWithEmailAndPassword(auth, cleanEmail, cleanPin);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
+      try {
+        await createUserWithEmailAndPassword(auth, cleanEmail, cleanPin);
+        return;
+      } catch {
+        throw new Error('Unable to authenticate this account for OTP verification. Please check your password.');
+      }
+    }
+    throw new Error(formatCloudErrorMessage(err));
+  }
+}
+
+export async function registerCloudWorkspace(db: AttendMarkDb): Promise<{
+  workspaceCode: string;
+  db: AttendMarkDb;
+}> {
+  const email = normalizeTeacherEmail(db.profile.email);
+  if (!isValidTeacherEmail(email)) {
+    throw new Error('A valid Teacher Email ID is required for cloud sync.');
+  }
+
+  const rawPin = (db.profile.teacherPin || '').trim();
+  if (rawPin.length < 6) {
+    throw new Error('Please choose a Teacher Password / PIN of at least 6 characters.');
+  }
+
+  // Register teacher credentials in Firebase Auth if not already active from the verification step
+  if (!auth.currentUser || auth.currentUser.email?.toLowerCase() !== email) {
+    try {
+      await createUserWithEmailAndPassword(auth, email, rawPin);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/operation-not-allowed') {
+        throw new Error(
+          'Email/Password Sign-In must be enabled in Firebase Console (Authentication -> Sign-in method -> Email/Password) before creating accounts with email reset support.'
+        );
+      }
+      if (code === 'auth/email-already-in-use') {
+        try {
+          await signInWithEmailAndPassword(auth, email, rawPin);
+        } catch {
+          throw new Error(
+            'An account with this Email ID already exists. Please Sign In or use Forgot Password.'
+          );
+        }
+      } else if (code === 'auth/weak-password') {
+        throw new Error('Password / PIN must be at least 6 characters.');
+      } else {
+        throw new Error(formatCloudErrorMessage(err));
+      }
     }
   }
 
@@ -471,11 +572,19 @@ export async function connectCloudWorkspace(params: {
   }
 
   const remoteProfile = (wsData.profile || {}) as Partial<TeacherProfile>;
+  const authEmailVerified =
+    Boolean(auth.currentUser?.emailVerified) &&
+    auth.currentUser?.email?.toLowerCase() === cleanEmail;
+  const authPhoneMatched =
+    Boolean(auth.currentUser?.phoneNumber) &&
+    Boolean(remoteProfile.phoneE164) &&
+    auth.currentUser?.phoneNumber === remoteProfile.phoneE164;
+
   const hydrated = ensureDbIntegrity({
     profile: {
       fullName: remoteProfile.fullName || 'Teacher',
       email: cleanEmail,
-      phoneE164: remoteProfile.phoneE164 || '',
+      phoneE164: remoteProfile.phoneE164 || auth.currentUser?.phoneNumber || '',
       schoolName: remoteProfile.schoolName || '',
       designation: remoteProfile.designation || '',
       preferredWhatsAppApp: remoteProfile.preferredWhatsAppApp || 'com.whatsapp',
@@ -484,7 +593,17 @@ export async function connectCloudWorkspace(params: {
       lowAttendanceThreshold:
         typeof remoteProfile.lowAttendanceThreshold === 'number'
           ? remoteProfile.lowAttendanceThreshold
-          : 75
+          : 75,
+      emailVerified: Boolean(remoteProfile.emailVerified) || authEmailVerified,
+      phoneVerified: Boolean(remoteProfile.phoneVerified) || authPhoneMatched,
+      emailVerifiedAt:
+        typeof remoteProfile.emailVerifiedAt === 'number'
+          ? remoteProfile.emailVerifiedAt
+          : undefined,
+      phoneVerifiedAt:
+        typeof remoteProfile.phoneVerifiedAt === 'number'
+          ? remoteProfile.phoneVerifiedAt
+          : undefined
     },
     activeClassId: typeof wsData.activeClassId === 'string' ? wsData.activeClassId : '',
     classes: Array.isArray(wsData.classes) ? wsData.classes : [],
@@ -733,10 +852,19 @@ export function subscribeWorkspace(
       const updatedTs = wsData.updatedAt instanceof Timestamp ? wsData.updatedAt.toMillis() : Date.now();
       const remoteProfile = (wsData.profile || {}) as Partial<TeacherProfile>;
 
+      const resolvedEmail = normalizeTeacherEmail(remoteProfile.email || localEmail);
+      const authEmailVerified =
+        Boolean(auth.currentUser?.emailVerified) &&
+        auth.currentUser?.email?.toLowerCase() === resolvedEmail;
+      const authPhoneMatched =
+        Boolean(auth.currentUser?.phoneNumber) &&
+        Boolean(remoteProfile.phoneE164) &&
+        auth.currentUser?.phoneNumber === remoteProfile.phoneE164;
+
       const reconstructed = ensureDbIntegrity({
         profile: {
           fullName: remoteProfile.fullName || 'Teacher',
-          email: normalizeTeacherEmail(remoteProfile.email || localEmail),
+          email: resolvedEmail,
           phoneE164: remoteProfile.phoneE164 || '',
           schoolName: remoteProfile.schoolName || '',
           designation: remoteProfile.designation || '',
@@ -746,7 +874,17 @@ export function subscribeWorkspace(
           lowAttendanceThreshold:
             typeof remoteProfile.lowAttendanceThreshold === 'number'
               ? remoteProfile.lowAttendanceThreshold
-              : 75
+              : 75,
+          emailVerified: Boolean(remoteProfile.emailVerified) || authEmailVerified,
+          phoneVerified: Boolean(remoteProfile.phoneVerified) || authPhoneMatched,
+          emailVerifiedAt:
+            typeof remoteProfile.emailVerifiedAt === 'number'
+              ? remoteProfile.emailVerifiedAt
+              : undefined,
+          phoneVerifiedAt:
+            typeof remoteProfile.phoneVerifiedAt === 'number'
+              ? remoteProfile.phoneVerifiedAt
+              : undefined
         },
         activeClassId: typeof wsData.activeClassId === 'string' ? wsData.activeClassId : '',
         classes: Array.isArray(wsData.classes) ? wsData.classes : [],

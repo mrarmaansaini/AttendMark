@@ -10,12 +10,20 @@ import {
   KeyRound,
   LogIn,
   Mail,
+  ShieldCheck,
   UserCheck
 } from 'lucide-react';
 import { AttendMarkDb, SavedTeacherAccount, StudentPassPayload, ToastType } from '../types/attendmark';
-import { isValidTeacherEmail, normalizeTeacherEmail } from '../utils/attendmarkHelpers';
+import {
+  COUNTRY_DIAL_CODES,
+  isValidTeacherEmail,
+  normalizeTeacherEmail
+} from '../utils/attendmarkHelpers';
+import { formatCloudErrorMessage, prepareTeacherAuthForVerification } from '../utils/cloudSync';
+import { normalizePhoneNumberE164 } from '../utils/otpVerification';
 import { getStoredStudentPass, saveStoredStudentPass } from '../utils/storage';
 import { PWAInstallButton } from './PWAInstallButton';
+import { VerificationFlowCard } from './VerificationFlowCard';
 
 interface AuthPortalProps {
   initialMode: 'teacher' | 'student';
@@ -29,9 +37,14 @@ interface AuthPortalProps {
   onTeacherRegister: (data: {
     name: string;
     email: string;
+    phoneE164: string;
     school: string;
     pin: string;
     workspaceCode?: string;
+    emailVerified: boolean;
+    phoneVerified: boolean;
+    emailVerifiedAt?: number;
+    phoneVerifiedAt?: number;
   }) => Promise<string | null>;
   onSendPasswordReset: (email: string) => Promise<string | null>;
   onStudentLogin: (code: string) => Promise<string | null>;
@@ -66,8 +79,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   // Teacher registration state
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
+  const [regDialCode, setRegDialCode] = useState('+91');
+  const [regPhoneDigits, setRegPhoneDigits] = useState('');
   const [regSchool, setRegSchool] = useState('');
   const [regPin, setRegPin] = useState('');
+  const [regStep, setRegStep] = useState<'details' | 'verify'>('details');
+  const [regEmailVerified, setRegEmailVerified] = useState(false);
+  const [regPhoneVerified, setRegPhoneVerified] = useState(false);
+  const [regEmailVerifiedAt, setRegEmailVerifiedAt] = useState<number | undefined>(undefined);
+  const [regPhoneVerifiedAt, setRegPhoneVerifiedAt] = useState<number | undefined>(undefined);
   const [onboardError, setOnboardError] = useState('');
   const [registerBusy, setRegisterBusy] = useState(false);
 
@@ -134,24 +154,92 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
+  const regPhoneE164 = useMemo(
+    () => normalizePhoneNumberE164(regDialCode, regPhoneDigits),
+    [regDialCode, regPhoneDigits]
+  );
+
+  const handleProceedToVerification = async (e: React.FormEvent) => {
     e.preventDefault();
     setOnboardError('');
+    const cleanName = regName.trim();
+    const cleanEmail = normalizeTeacherEmail(regEmail);
+    const cleanSchool = regSchool.trim();
+    const cleanPin = regPin.trim();
+
+    if (!cleanName || !cleanEmail || !cleanSchool) {
+      setOnboardError('Please enter your Name, Email ID, and School Name.');
+      return;
+    }
+    if (!isValidTeacherEmail(cleanEmail)) {
+      setOnboardError('Please enter a valid Teacher Email ID (e.g. teacher@school.edu).');
+      return;
+    }
+    if (!regPhoneE164) {
+      setOnboardError('Please enter a valid Phone Number with country code for SMS OTP.');
+      return;
+    }
+    if (cleanPin.length < 6) {
+      setOnboardError('Password / PIN must be at least 6 characters.');
+      return;
+    }
+
+    const existingLocal = savedAccounts.find(
+      (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
+    );
+    if (existingLocal) {
+      setOnboardError(
+        'An account with this Email ID already exists on this device. Please use Sign In instead.'
+      );
+      return;
+    }
+
+    setRegisterBusy(true);
+    try {
+      await prepareTeacherAuthForVerification(cleanEmail, cleanPin);
+      setRegEmailVerified(false);
+      setRegPhoneVerified(false);
+      setRegEmailVerifiedAt(undefined);
+      setRegPhoneVerifiedAt(undefined);
+      setRegStep('verify');
+      showToast('Step 2: Verify your Email ID and Phone Number via OTP.', 'info');
+    } catch (err) {
+      setOnboardError(formatCloudErrorMessage(err));
+    } finally {
+      setRegisterBusy(false);
+    }
+  };
+
+  const handleCompleteVerifiedRegister = async () => {
+    setOnboardError('');
+    if (!regEmailVerified || !regPhoneVerified) {
+      setOnboardError('Please verify both your Email ID and Phone Number via OTP to continue.');
+      return;
+    }
     setRegisterBusy(true);
     try {
       const err = await onTeacherRegister({
         name: regName,
-        email: regEmail,
+        email: normalizeTeacherEmail(regEmail),
+        phoneE164: regPhoneE164,
         school: regSchool,
-        pin: regPin
+        pin: regPin,
+        emailVerified: true,
+        phoneVerified: true,
+        emailVerifiedAt: regEmailVerifiedAt || Date.now(),
+        phoneVerifiedAt: regPhoneVerifiedAt || Date.now()
       });
       if (err) {
         setOnboardError(err);
       } else {
         setRegName('');
         setRegEmail('');
+        setRegPhoneDigits('');
         setRegSchool('');
         setRegPin('');
+        setRegStep('details');
+        setRegEmailVerified(false);
+        setRegPhoneVerified(false);
       }
     } finally {
       setRegisterBusy(false);
@@ -619,85 +707,184 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   </div>
                   )
                 ) : (
-                  <div className="space-y-3">
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Create a cloud-synced teacher account with your Email ID and PIN. Your
-                      classes, students, and marks stay available across mobile, web, and desktop.
-                    </p>
+                  regStep === 'details' ? (
+                    <div className="space-y-3">
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Create a verified cloud teacher account. Both your{' '}
+                        <strong>Email ID</strong> and <strong>Phone Number</strong> will be verified
+                        by OTP to prevent fake accounts.
+                      </p>
 
-                    <form onSubmit={handleRegisterSubmit} className="space-y-2.5">
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          Teacher Full Name *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={regName}
-                          onChange={(e) => setRegName(e.target.value)}
-                          placeholder="e.g. Alex Rivera"
-                          className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          Teacher Email ID *
-                        </label>
-                        <input
-                          type="email"
-                          required
-                          value={regEmail}
-                          onChange={(e) => setRegEmail(e.target.value)}
-                          placeholder="e.g. alex.rivera@school.edu"
-                          className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          School / Institute Name *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={regSchool}
-                          onChange={(e) => setRegSchool(e.target.value)}
-                          placeholder="e.g. St. Xavier's International School"
-                          className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          Teacher Password / PIN * (Min 6 characters)
-                        </label>
-                        <input
-                          type="password"
-                          required
-                          minLength={6}
-                          value={regPin}
-                          onChange={(e) => setRegPin(e.target.value)}
-                          placeholder="Protects your cloud workspace & email reset"
-                          autoComplete="new-password"
-                          className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
-                        />
-                      </div>
+                      <form onSubmit={handleProceedToVerification} className="space-y-2.5">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Teacher Full Name *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={regName}
+                            onChange={(e) => setRegName(e.target.value)}
+                            placeholder="e.g. Alex Rivera"
+                            className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Teacher Email ID *
+                          </label>
+                          <input
+                            type="email"
+                            required
+                            value={regEmail}
+                            onChange={(e) => setRegEmail(e.target.value)}
+                            placeholder="e.g. alex.rivera@school.edu"
+                            className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Teacher Phone Number * (OTP Verified)
+                          </label>
+                          <div className="flex gap-2">
+                            <select
+                              value={regDialCode}
+                              onChange={(e) => setRegDialCode(e.target.value)}
+                              className="px-2.5 py-2 border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 bg-white focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                              aria-label="Country dial code"
+                            >
+                              {COUNTRY_DIAL_CODES.map((c) => (
+                                <option key={`${c.code}-${c.dialCode}`} value={c.dialCode}>
+                                  {c.code} ({c.dialCode})
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              type="tel"
+                              required
+                              value={regPhoneDigits}
+                              onChange={(e) =>
+                                setRegPhoneDigits(e.target.value.replace(/[^\d]/g, ''))
+                              }
+                              placeholder="10-digit mobile number"
+                              className="flex-1 px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            School / Institute Name *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={regSchool}
+                            onChange={(e) => setRegSchool(e.target.value)}
+                            placeholder="e.g. St. Xavier's International School"
+                            className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Teacher Password / PIN * (Min 6 characters)
+                          </label>
+                          <input
+                            type="password"
+                            required
+                            minLength={6}
+                            value={regPin}
+                            onChange={(e) => setRegPin(e.target.value)}
+                            placeholder="Protects your cloud workspace & email reset"
+                            autoComplete="new-password"
+                            className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
 
-                      {onboardError && (
-                        <p className="text-xs font-semibold text-rose-600">{onboardError}</p>
-                      )}
+                        {onboardError && (
+                          <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                            {onboardError}
+                          </p>
+                        )}
 
-                      <div className="pt-1">
+                        <div className="pt-1">
+                          <button
+                            type="submit"
+                            disabled={registerBusy}
+                            className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition whitespace-nowrap"
+                          >
+                            {registerBusy
+                              ? 'Preparing Verification...'
+                              : 'Continue to Email & Phone Verification'}
+                          </button>
+                        </div>
+                      </form>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-slate-900 flex items-center space-x-1.5">
+                            <ShieldCheck className="w-4 h-4 text-indigo-600" />
+                            <span>Verify Email ID &amp; Phone OTP</span>
+                          </h4>
+                          <p className="text-[11px] text-slate-500">
+                            Complete both checks below to activate your verified teacher account.
+                          </p>
+                        </div>
                         <button
-                          type="submit"
-                          disabled={registerBusy}
-                          className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition whitespace-nowrap"
+                          type="button"
+                          onClick={() => {
+                            setRegStep('details');
+                            setOnboardError('');
+                          }}
+                          className="text-xs font-semibold text-indigo-600 hover:underline flex items-center space-x-1 shrink-0"
                         >
-                          {registerBusy
-                            ? 'Creating Cloud Workspace...'
-                            : 'Create Cloud Teacher Account & Enter'}
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          <span>Edit Details</span>
                         </button>
                       </div>
-                    </form>
-                  </div>
+
+                      <VerificationFlowCard
+                        email={normalizeTeacherEmail(regEmail)}
+                        phoneE164={regPhoneE164}
+                        emailVerified={regEmailVerified}
+                        phoneVerified={regPhoneVerified}
+                        teacherPin={regPin}
+                        allowPhoneEdit={false}
+                        containerIdPrefix="auth-register"
+                        onEmailVerified={(ts) => {
+                          setRegEmailVerified(true);
+                          setRegEmailVerifiedAt(ts);
+                          setOnboardError('');
+                        }}
+                        onPhoneVerified={(_verifiedPhone, ts) => {
+                          setRegPhoneVerified(true);
+                          setRegPhoneVerifiedAt(ts);
+                          setOnboardError('');
+                        }}
+                        showToast={showToast}
+                      />
+
+                      {onboardError && (
+                        <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                          {onboardError}
+                        </p>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={registerBusy || !regEmailVerified || !regPhoneVerified}
+                        onClick={() => void handleCompleteVerifiedRegister()}
+                        className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:text-slate-500 text-white font-bold text-xs rounded-xl shadow-sm transition whitespace-nowrap"
+                      >
+                        {registerBusy
+                          ? 'Creating Verified Workspace...'
+                          : regEmailVerified && regPhoneVerified
+                            ? 'Complete Verified Registration & Enter'
+                            : 'Verify Email & Phone OTP First'}
+                      </button>
+                    </div>
+                  )
                 )}
               </div>
             )}

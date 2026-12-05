@@ -44,7 +44,7 @@
         },
         "profile": {
           "type": "object",
-          "description": "Teacher display profile without raw PIN."
+          "description": "Teacher display profile without raw PIN, including emailVerified and phoneVerified status flags."
         },
         "activeClassId": {
           "type": "string",

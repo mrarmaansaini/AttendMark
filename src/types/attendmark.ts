@@ -33,6 +33,10 @@ export interface TeacherProfile {
   teacherPin: string;
   workspaceCode?: string;
   lowAttendanceThreshold?: number;
+  emailVerified?: boolean;
+  phoneVerified?: boolean;
+  emailVerifiedAt?: number;
+  phoneVerifiedAt?: number;
 }
 
 export interface ClassRoom {

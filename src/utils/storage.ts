@@ -33,7 +33,9 @@ export function createEmptyDb(): AttendMarkDb {
       designation: '',
       preferredWhatsAppApp: 'com.whatsapp',
       teacherPin: '',
-      lowAttendanceThreshold: 75
+      lowAttendanceThreshold: 75,
+      emailVerified: false,
+      phoneVerified: false
     },
     activeClassId: '',
     classes: [],

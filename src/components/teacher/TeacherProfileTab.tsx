@@ -7,6 +7,7 @@ import {
   Lock,
   LogOut,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Upload,
   User
@@ -20,6 +21,7 @@ import {
   normalizeTeacherEmail
 } from '../../utils/attendmarkHelpers';
 import { updateTeacherAuthPassword } from '../../utils/cloudSync';
+import { normalizePhoneNumberE164 } from '../../utils/otpVerification';
 import {
   ensureDbIntegrity,
   getTeacherAccountKey,
@@ -27,6 +29,7 @@ import {
   saveTeachersStore
 } from '../../utils/storage';
 import { PWAInstallButton } from '../PWAInstallButton';
+import { VerificationFlowCard } from '../VerificationFlowCard';
 
 interface TeacherProfileTabProps {
   db: AttendMarkDb;
@@ -70,7 +73,9 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
   }, [db.profile]);
 
   const handleSaveProfile = () => {
-    const cleanEmail = normalizeTeacherEmail(email);
+    const cleanEmail = db.profile.workspaceCode && isValidTeacherEmail(db.profile.email)
+      ? normalizeTeacherEmail(db.profile.email)
+      : normalizeTeacherEmail(email);
     if (!isValidTeacherEmail(cleanEmail)) {
       showToast('Please enter a valid Teacher Email ID', 'error');
       return;
@@ -88,15 +93,30 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
       saveTeachersStore(store);
     }
 
+    const normalizedInputPhone = normalizePhoneNumberE164(phone) || phone.trim();
+    const prevNormalizedPhone =
+      normalizePhoneNumberE164(db.profile.phoneE164) || (db.profile.phoneE164 || '').trim();
+    const phoneChanged = normalizedInputPhone !== prevNormalizedPhone;
+    const emailChanged = cleanEmail !== normalizeTeacherEmail(db.profile.email);
+
     onUpdateProfile({
       ...db.profile,
       fullName: fullName.trim() || db.profile.fullName,
       email: cleanEmail,
       schoolName: schoolName.trim(),
       designation: designation.trim(),
-      phoneE164: phone.trim()
+      phoneE164: normalizedInputPhone,
+      emailVerified: emailChanged ? false : Boolean(db.profile.emailVerified),
+      emailVerifiedAt: emailChanged ? undefined : db.profile.emailVerifiedAt,
+      phoneVerified: phoneChanged ? false : Boolean(db.profile.phoneVerified),
+      phoneVerifiedAt: phoneChanged ? undefined : db.profile.phoneVerifiedAt
     });
-    showToast('Profile updated and syncing to cloud!', 'success');
+    showToast(
+      phoneChanged
+        ? 'Profile updated! Verify your new phone number with OTP above.'
+        : 'Profile updated and syncing to cloud!',
+      'success'
+    );
   };
 
   const handleSavePin = async () => {
@@ -183,8 +203,89 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
           ? { label: 'Offline (Cached Locally)', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
           : { label: 'Sync Attention Needed', cls: 'bg-rose-50 text-rose-700 border-rose-200' };
 
+  const bothVerified = Boolean(db.profile.emailVerified && db.profile.phoneVerified);
+
   return (
     <section className="space-y-6">
+      {/* Account Verification Card (Email ID & Phone OTP) */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center space-x-3">
+            <div
+              className={`w-12 h-12 rounded-2xl flex items-center justify-center ${
+                bothVerified
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : 'bg-amber-100 text-amber-700'
+              }`}
+            >
+              {bothVerified ? (
+                <ShieldCheck className="w-6 h-6" />
+              ) : (
+                <ShieldAlert className="w-6 h-6" />
+              )}
+            </div>
+            <div>
+              <h3 className="font-bold text-slate-900 text-lg">
+                Account Verification (Email ID &amp; Phone OTP)
+              </h3>
+              <p className="text-xs text-slate-500">
+                {bothVerified
+                  ? 'Your Email ID and Phone Number are verified for authentic teacher access.'
+                  : 'Verify your Email ID and Phone Number by OTP to secure your account.'}
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`px-3 py-1 rounded-xl border text-xs font-bold whitespace-nowrap ${
+              bothVerified
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}
+          >
+            {bothVerified ? 'Fully Verified' : 'Action Recommended'}
+          </span>
+        </div>
+
+        <VerificationFlowCard
+          email={normalizeTeacherEmail(db.profile.email)}
+          phoneE164={phone || db.profile.phoneE164 || ''}
+          emailVerified={Boolean(db.profile.emailVerified)}
+          phoneVerified={Boolean(db.profile.phoneVerified)}
+          teacherPin={db.profile.teacherPin}
+          allowPhoneEdit={true}
+          containerIdPrefix="settings-profile"
+          onEmailVerified={(ts) => {
+            onUpdateProfile({
+              ...db.profile,
+              emailVerified: true,
+              emailVerifiedAt: ts
+            });
+          }}
+          onPhoneVerified={(verifiedPhone, ts) => {
+            setPhone(verifiedPhone);
+            onUpdateProfile({
+              ...db.profile,
+              phoneE164: verifiedPhone,
+              phoneVerified: true,
+              phoneVerifiedAt: ts
+            });
+          }}
+          onPhoneChanged={(nextPhone) => {
+            setPhone(nextPhone);
+            if (db.profile.phoneVerified && nextPhone !== db.profile.phoneE164) {
+              onUpdateProfile({
+                ...db.profile,
+                phoneE164: nextPhone,
+                phoneVerified: false,
+                phoneVerifiedAt: undefined
+              });
+            }
+          }}
+          showToast={showToast}
+        />
+      </div>
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {/* Teacher Information Card */}
         <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
@@ -219,10 +320,16 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
                 type="email"
                 required
                 value={email}
+                disabled={Boolean(db.profile.workspaceCode && isValidTeacherEmail(db.profile.email))}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="e.g. teacher@school.edu"
-                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm disabled:bg-slate-50 disabled:text-slate-500 focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
               />
+              {db.profile.workspaceCode && (
+                <p className="text-[10px] text-slate-400 mt-1">
+                  Primary login Email ID for Workspace {db.profile.workspaceCode}
+                </p>
+              )}
             </div>
 
             <div>

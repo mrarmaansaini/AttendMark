@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -13,182 +14,134 @@ import {
   updateDoc,
   writeBatch
 } from 'firebase/firestore';
-import { auth, firestore } from '../firebase';
+import { firestore, handleFirestoreError, OperationType } from '../firebase';
 import {
   ActiveMeetingSummary,
+  AttendanceStatus,
   AttendMarkDb,
   ClassRoom,
   LiveMeetingDoc,
   LobbyStatus,
   MeetingAttendanceSummaryRow,
   MeetingChatMessage,
-  MeetingParticipant,
   MeetingPoll,
   MeetingQuestion,
   Student,
   WhiteboardStroke
 } from '../types/attendmark';
-import { hashTeacherPin, normalizeTeacherEmail, normalizeWorkspaceCode } from './attendmarkHelpers';
+import { hashTeacherPin, normalizeWorkspaceCode } from './attendmarkHelpers';
 
-export interface MeetingServerConfig {
-  livekitConfigured: boolean;
-  livekitUrl: string | null;
-  maxRecommendedP2P: number;
+export async function resolvePinAuthProof(email: string, rawOrHash: string): Promise<string> {
+  const clean = (rawOrHash || '').trim();
+  if (!clean) return '';
+  if (/^[a-f0-9]{64}$/.test(clean)) return clean;
+  return hashTeacherPin(email, clean);
 }
 
-export interface WebRtcSignalPacket {
-  id: string;
-  fromId: string;
-  toId: string;
-  type: 'offer' | 'answer' | 'ice';
-  payload: string;
-}
-
-async function getBearerHeaders(): Promise<Record<string, string>> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const token = await auth.currentUser?.getIdToken().catch(() => null);
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+export function generateMeetingId(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 8; i++) {
+    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
   }
-  return headers;
+  return `mtg_${suffix}`;
 }
 
-export async function getMeetingServerConfig(): Promise<MeetingServerConfig> {
+export async function fetchMeetingDoc(meetingId: string): Promise<LiveMeetingDoc | null> {
+  const cleanId = meetingId.trim();
+  if (!cleanId) return null;
+  const path = `meetings/${cleanId}`;
   try {
-    const res = await fetch('/api/meeting/config');
-    if (!res.ok) {
-      return { livekitConfigured: false, livekitUrl: null, maxRecommendedP2P: 999999 };
-    }
-    return (await res.json()) as MeetingServerConfig;
-  } catch {
-    return { livekitConfigured: false, livekitUrl: null, maxRecommendedP2P: 999999 };
+    const snap = await getDoc(doc(firestore, 'meetings', cleanId));
+    if (!snap.exists()) return null;
+    return snap.data() as LiveMeetingDoc;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
   }
 }
 
-export async function requestLiveKitToken(params: {
-  meetingId: string;
-  workspaceCode: string;
-  participantId: string;
-  participantName: string;
-  role: 'teacher' | 'student';
-  pinAuthProof?: string;
-  studentCode?: string;
-}): Promise<{ token: string; url: string } | null> {
-  const headers = await getBearerHeaders();
-  const res = await fetch('/api/meeting/token', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params)
-  });
-  if (res.status === 503) {
-    return null;
+async function updateClassStudentPassesActiveMeeting(
+  db: AttendMarkDb,
+  classId: string,
+  pinAuthProof: string,
+  summary: ActiveMeetingSummary | null
+): Promise<void> {
+  const targets = db.students.filter((s) => s.classId === classId && s.uniqueCode);
+  for (let i = 0; i < targets.length; i += 400) {
+    const chunk = targets.slice(i, i + 400);
+    const batch = writeBatch(firestore);
+    chunk.forEach((stu) => {
+      const code = stu.uniqueCode.trim().toUpperCase();
+      batch.update(doc(firestore, 'studentPasses', code), {
+        activeMeeting: summary,
+        pinAuthProof,
+        updatedAt: serverTimestamp()
+      });
+    });
+    await batch.commit().catch(() => {
+      // Ignore if student pass has not yet been pushed to cloud
+    });
   }
-  const data = (await res.json()) as { token?: string; url?: string; error?: string };
-  if (!res.ok || !data.token || !data.url) {
-    throw new Error(data.error || 'Could not authorize live classroom stream.');
-  }
-  return { token: data.token, url: data.url };
 }
 
-export async function sendServerModeration(params: {
-  meetingId: string;
-  workspaceCode: string;
-  pinAuthProof: string;
-  action: 'mute-all' | 'mute-participant' | 'kick' | 'set-speak-permission' | 'end-room';
-  targetIdentity?: string;
-  teacherIdentity?: string;
-  canPublish?: boolean;
-}): Promise<void> {
-  const headers = await getBearerHeaders();
-  await fetch('/api/meeting/moderate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params)
-  }).catch(() => {});
-}
-
-export function generateMeetingId(classId: string): string {
-  const cleanClass = (classId || 'cls').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'cls';
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `mtg_${cleanClass}_${Date.now().toString(36)}_${rand}`;
-}
-
-export async function createLiveMeeting(params: {
+export async function startLiveMeeting(params: {
   db: AttendMarkDb;
   cls: ClassRoom;
   title: string;
+  minAttendancePct: number;
   waitingRoomEnabled: boolean;
   lectureMode: boolean;
-  minAttendancePct?: number;
+  allowWhiteboardDraw: boolean;
+  rawPinOrProof: string;
 }): Promise<{ meeting: LiveMeetingDoc; pinAuthProof: string }> {
   const workspaceCode = normalizeWorkspaceCode(params.db.profile.workspaceCode);
   if (!workspaceCode) {
-    throw new Error('Sync your workspace to Firebase before launching a Live Class.');
+    throw new Error('Sync your workspace to cloud before starting a live classroom.');
   }
 
-  const cleanEmail = normalizeTeacherEmail(params.db.profile.email);
-  const pinAuthProof = await hashTeacherPin(cleanEmail, params.db.profile.teacherPin);
-  const meetingId = generateMeetingId(params.cls.id);
+  const pinAuthProof = await resolvePinAuthProof(params.db.profile.email, params.rawPinOrProof);
+  const meetingId = generateMeetingId();
   const startedAt = Date.now();
-  const hostIdentity = 'HOST_TEACHER';
 
   const meeting: LiveMeetingDoc = {
     meetingId,
     workspaceCode,
     classId: params.cls.id,
-    className: params.cls.name.slice(0, 120),
-    title: (params.title.trim() || `${params.cls.name} Live Class`).slice(0, 160),
-    hostName: (params.db.profile.fullName || 'Teacher').slice(0, 120),
-    hostIdentity,
+    className: `${params.cls.name}${params.cls.section ? ` (${params.cls.section})` : ''}`.slice(
+      0,
+      120
+    ),
+    title: params.title.trim().slice(0, 160) || `${params.cls.name} Live Class`,
+    hostName: (params.db.profile.fullName || 'Teacher').trim().slice(0, 120),
+    hostIdentity: 'HOST_TEACHER',
     status: 'live',
     startedAt,
     endedAt: 0,
-    minAttendancePct: params.minAttendancePct || 75,
+    minAttendancePct: Math.min(100, Math.max(1, Math.round(params.minAttendancePct || 75))),
     waitingRoomEnabled: params.waitingRoomEnabled,
     lectureMode: params.lectureMode,
     locked: false,
-    allowWhiteboardDraw: false,
+    allowWhiteboardDraw: params.allowWhiteboardDraw,
     muteAllCounter: 0,
     kickedCodes: [],
     activeStageMode: 'grid'
   };
 
-  // 1. Commit meeting parent document first so it exists in Firestore
-  await setDoc(doc(firestore, 'meetings', meetingId), {
-    ...meeting,
-    pinAuthProof,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
-
-  // 2. Commit initial host participant and whiteboard subcollection documents
-  await Promise.all([
-    setDoc(doc(firestore, 'meetings', meetingId, 'participants', hostIdentity), {
-      participantId: hostIdentity,
-      name: meeting.hostName,
-      rollNo: 'HOST',
-      role: 'teacher',
-      lobbyStatus: 'admitted',
-      micMuted: false,
-      camOff: false,
-      handRaisedAt: 0,
-      joinedAt: startedAt,
-      lastHeartbeatAt: startedAt,
-      accumulatedSeconds: 0,
+  const path = `meetings/${meetingId}`;
+  try {
+    await setDoc(doc(firestore, 'meetings', meetingId), {
+      ...meeting,
       pinAuthProof,
+      createdAt: serverTimestamp(),
       updatedAt: serverTimestamp()
-    }),
-    setDoc(doc(firestore, 'meetings', meetingId, 'whiteboard', 'board'), {
-      strokes: [],
-      pinAuthProof,
-      updatedAt: serverTimestamp()
-    })
-  ]);
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 
-  // Notify enrolled students on their StudentPass documents
-  const activeSummary: ActiveMeetingSummary = {
+  const summary: ActiveMeetingSummary = {
     meetingId,
-    classId: meeting.classId,
+    classId: params.cls.id,
     className: meeting.className,
     title: meeting.title,
     startedAt,
@@ -197,33 +150,38 @@ export async function createLiveMeeting(params: {
     status: 'live'
   };
 
-  const classStudents = params.db.students.filter(
-    (s) => s.classId === params.cls.id && /^AM-[A-Z0-9]{4,16}$/.test((s.uniqueCode || '').trim().toUpperCase())
-  );
-
-  for (let i = 0; i < classStudents.length; i += 350) {
-    const chunk = classStudents.slice(i, i + 350);
-    const passBatch = writeBatch(firestore);
-    for (const s of chunk) {
-      const code = s.uniqueCode.trim().toUpperCase();
-      passBatch.update(doc(firestore, 'studentPasses', code), {
-        pinAuthProof,
-        activeMeeting: activeSummary,
-        updatedAt: serverTimestamp()
-      });
-    }
-    await passBatch.commit().catch(() => {});
-  }
-
+  await updateClassStudentPassesActiveMeeting(params.db, params.cls.id, pinAuthProof, summary);
   return { meeting, pinAuthProof };
 }
 
-export async function updateMeetingHostSettings(params: {
-  meetingId: string;
+export async function endLiveMeeting(params: {
+  db: AttendMarkDb;
+  meeting: LiveMeetingDoc;
   pinAuthProof: string;
+}): Promise<void> {
+  const proof = await resolvePinAuthProof(params.db.profile.email, params.pinAuthProof);
+  const path = `meetings/${params.meeting.meetingId}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', params.meeting.meetingId), {
+      status: 'ended',
+      endedAt: Date.now(),
+      pinAuthProof: proof,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+
+  await updateClassStudentPassesActiveMeeting(params.db, params.meeting.classId, proof, null);
+}
+
+export async function updateMeetingControls(
+  meetingId: string,
+  pinAuthProof: string,
   patch: Partial<
     Pick<
       LiveMeetingDoc,
+      | 'title'
       | 'waitingRoomEnabled'
       | 'lectureMode'
       | 'locked'
@@ -231,206 +189,137 @@ export async function updateMeetingHostSettings(params: {
       | 'muteAllCounter'
       | 'kickedCodes'
       | 'activeStageMode'
-      | 'title'
     >
-  >;
-}): Promise<void> {
-  await updateDoc(doc(firestore, 'meetings', params.meetingId), {
-    ...params.patch,
-    pinAuthProof: params.pinAuthProof,
-    updatedAt: serverTimestamp()
-  });
-}
-
-export async function endLiveMeeting(params: {
-  db: AttendMarkDb;
-  meeting: LiveMeetingDoc;
-  pinAuthProof: string;
-}): Promise<{ endedAt: number; participants: MeetingParticipant[] }> {
-  const endedAt = Date.now();
-  const participantsSnap = await getDocs(
-    collection(firestore, 'meetings', params.meeting.meetingId, 'participants')
-  );
-  const participants = participantsSnap.docs.map((d) => d.data() as MeetingParticipant);
-
-  await updateDoc(doc(firestore, 'meetings', params.meeting.meetingId), {
-    status: 'ended',
-    endedAt,
-    pinAuthProof: params.pinAuthProof,
-    updatedAt: serverTimestamp()
-  });
-
-  // Clear activeMeeting pointer on enrolled studentPasses
-  const classStudents = params.db.students.filter(
-    (s) =>
-      s.classId === params.meeting.classId &&
-      /^AM-[A-Z0-9]{4,16}$/.test((s.uniqueCode || '').trim().toUpperCase())
-  );
-  for (let i = 0; i < classStudents.length; i += 350) {
-    const chunk = classStudents.slice(i, i + 350);
-    const passBatch = writeBatch(firestore);
-    for (const s of chunk) {
-      const code = s.uniqueCode.trim().toUpperCase();
-      passBatch.update(doc(firestore, 'studentPasses', code), {
-        pinAuthProof: params.pinAuthProof,
-        activeMeeting: null,
-        updatedAt: serverTimestamp()
-      });
-    }
-    await passBatch.commit().catch(() => {});
-  }
-
-  await sendServerModeration({
-    meetingId: params.meeting.meetingId,
-    workspaceCode: params.meeting.workspaceCode,
-    pinAuthProof: params.pinAuthProof,
-    action: 'end-room'
-  });
-
-  return { endedAt, participants };
-}
-
-export function computeMeetingAttendanceSummary(params: {
-  students: Student[];
-  participants: MeetingParticipant[];
-  startedAt: number;
-  endedAt: number;
-  minPct?: number;
-}): MeetingAttendanceSummaryRow[] {
-  const minPct = params.minPct || 75;
-  const totalMeetingSeconds = Math.max(60, Math.round((params.endedAt - params.startedAt) / 1000));
-  const byCode = new Map<string, MeetingParticipant>();
-  params.participants.forEach((p) => {
-    if (p.role === 'student') {
-      byCode.set(p.participantId.trim().toUpperCase(), p);
-    }
-  });
-
-  return params.students.map((student) => {
-    const code = (student.uniqueCode || '').trim().toUpperCase();
-    const record = byCode.get(code);
-    const accSec = record ? Math.max(0, Math.round(record.accumulatedSeconds || 0)) : 0;
-    const pct = Math.min(100, Math.round((accSec / totalMeetingSeconds) * 100));
-    const suggestedStatus =
-      pct >= minPct ? 'PRESENT' : accSec > 0 ? 'LATE' : 'ABSENT';
-    return {
-      student,
-      accumulatedSeconds: accSec,
-      totalMeetingSeconds,
-      percentage: pct,
-      suggestedStatus,
-      selectedStatus: suggestedStatus
-    };
-  });
-}
-
-export async function joinMeetingAsStudent(params: {
-  meeting: LiveMeetingDoc;
-  student: Student;
-  micMuted: boolean;
-  camOff: boolean;
-}): Promise<MeetingParticipant> {
-  const code = params.student.uniqueCode.trim().toUpperCase();
-  const ref = doc(firestore, 'meetings', params.meeting.meetingId, 'participants', code);
-  const existing = await getDoc(ref);
-  const now = Date.now();
-
-  if (existing.exists()) {
-    const prev = existing.data() as MeetingParticipant;
-    if (prev.lobbyStatus === 'kicked' || prev.lobbyStatus === 'denied') {
-      throw new Error('You cannot re-enter this live class session.');
-    }
-    await updateDoc(ref, {
-      micMuted: params.micMuted,
-      camOff: params.camOff,
-      lastHeartbeatAt: now,
+  >
+): Promise<void> {
+  const path = `meetings/${meetingId}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', meetingId), {
+      ...patch,
+      pinAuthProof,
       updatedAt: serverTimestamp()
     });
-    return { ...prev, micMuted: params.micMuted, camOff: params.camOff, lastHeartbeatAt: now };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
 
-  const initialLobby: LobbyStatus = params.meeting.waitingRoomEnabled ? 'waiting' : 'admitted';
-  const entry: MeetingParticipant = {
-    participantId: code,
-    name: params.student.name.slice(0, 120),
-    rollNo: params.student.rollNo.slice(0, 32),
-    role: 'student',
-    lobbyStatus: initialLobby,
+export function subscribeMeeting(
+  meetingId: string,
+  onUpdate: (meeting: LiveMeetingDoc | null) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(firestore, 'meetings', meetingId),
+    (snap) => {
+      onUpdate(snap.exists() ? (snap.data() as LiveMeetingDoc) : null);
+    },
+    (err) => {
+      handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}`);
+    }
+  );
+}
+
+export async function upsertParticipantJoin(params: {
+  meetingId: string;
+  participantId: string;
+  name: string;
+  rollNo: string;
+  role: 'teacher' | 'student';
+  lobbyStatus: LobbyStatus;
+  micMuted: boolean;
+  camOff: boolean;
+  pinAuthProof?: string;
+}): Promise<void> {
+  const now = Date.now();
+  const payload: Record<string, unknown> = {
+    participantId: params.participantId,
+    name: params.name.slice(0, 120) || 'Participant',
+    rollNo: (params.rollNo || '').slice(0, 32),
+    role: params.role,
+    lobbyStatus: params.lobbyStatus,
     micMuted: params.micMuted,
     camOff: params.camOff,
     handRaisedAt: 0,
     joinedAt: now,
     lastHeartbeatAt: now,
-    accumulatedSeconds: 0
-  };
-
-  await setDoc(ref, {
-    ...entry,
+    accumulatedSeconds: 0,
     updatedAt: serverTimestamp()
-  });
-
-  return entry;
+  };
+  if (params.role === 'teacher' && params.pinAuthProof !== undefined) {
+    payload.pinAuthProof = params.pinAuthProof;
+  }
+  const path = `meetings/${params.meetingId}/participants/${params.participantId}`;
+  try {
+    await setDoc(doc(firestore, 'meetings', params.meetingId, 'participants', params.participantId), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
 }
 
-export async function updateStudentSelfState(params: {
-  meetingId: string;
-  participantId: string;
-  patch: Partial<
-    Pick<
-      MeetingParticipant,
-      'micMuted' | 'camOff' | 'handRaisedAt' | 'lastHeartbeatAt' | 'accumulatedSeconds'
-    >
-  >;
-}): Promise<void> {
-  await updateDoc(
-    doc(firestore, 'meetings', params.meetingId, 'participants', params.participantId),
-    {
-      ...params.patch,
-      updatedAt: serverTimestamp()
-    }
-  );
-}
-
-export async function hostModerateParticipant(params: {
-  meetingId: string;
-  participantId: string;
-  pinAuthProof: string;
-  patch: Partial<Pick<MeetingParticipant, 'lobbyStatus' | 'micMuted' | 'handRaisedAt'>>;
-}): Promise<void> {
-  await updateDoc(
-    doc(firestore, 'meetings', params.meetingId, 'participants', params.participantId),
-    {
-      ...params.patch,
-      pinAuthProof: params.pinAuthProof,
-      updatedAt: serverTimestamp()
-    }
-  );
-}
-
-export async function fetchMeetingDoc(meetingId: string): Promise<LiveMeetingDoc | null> {
-  const snap = await getDoc(doc(firestore, 'meetings', meetingId));
-  return snap.exists() ? (snap.data() as LiveMeetingDoc) : null;
-}
-
-export function subscribeMeeting(
+export async function updateParticipantState(
   meetingId: string,
-  onUpdate: (docData: LiveMeetingDoc | null) => void
-): Unsubscribe {
-  return onSnapshot(doc(firestore, 'meetings', meetingId), (snap) => {
-    onUpdate(snap.exists() ? (snap.data() as LiveMeetingDoc) : null);
-  });
+  participantId: string,
+  patch: {
+    micMuted?: boolean;
+    camOff?: boolean;
+    handRaisedAt?: number;
+    lastHeartbeatAt?: number;
+    accumulatedSeconds?: number;
+    lobbyStatus?: LobbyStatus;
+    pinAuthProof?: string;
+  }
+): Promise<void> {
+  const path = `meetings/${meetingId}/participants/${participantId}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', meetingId, 'participants', participantId), {
+      ...patch,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
-export function subscribeMeetingParticipants(
+export function subscribeParticipants(
   meetingId: string,
-  onUpdate: (list: MeetingParticipant[]) => void
+  onUpdate: (participants: Array<Record<string, unknown>>) => void
 ): Unsubscribe {
+  const q = query(collection(firestore, 'meetings', meetingId, 'participants'), limit(200));
   return onSnapshot(
-    collection(firestore, 'meetings', meetingId, 'participants'),
+    q,
     (snap) => {
-      onUpdate(snap.docs.map((d) => d.data() as MeetingParticipant));
+      onUpdate(snap.docs.map((d) => d.data() as Record<string, unknown>));
+    },
+    (err) => {
+      handleFirestoreError(err, OperationType.LIST, `meetings/${meetingId}/participants`);
     }
   );
+}
+
+export async function sendMeetingChat(params: {
+  meetingId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: 'teacher' | 'student';
+  text: string;
+}): Promise<void> {
+  const cleanText = params.text.trim().slice(0, 1000);
+  if (!cleanText) return;
+  const id = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const path = `meetings/${params.meetingId}/chat/${id}`;
+  try {
+    await setDoc(doc(firestore, 'meetings', params.meetingId, 'chat', id), {
+      id,
+      senderId: params.senderId,
+      senderName: params.senderName.slice(0, 120) || 'User',
+      senderRole: params.senderRole,
+      text: cleanText,
+      createdAtMs: Date.now(),
+      createdAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
 export function subscribeMeetingChat(
@@ -439,32 +328,81 @@ export function subscribeMeetingChat(
 ): Unsubscribe {
   const q = query(
     collection(firestore, 'meetings', meetingId, 'chat'),
-    orderBy('createdAtMs', 'asc')
+    orderBy('createdAtMs', 'asc'),
+    limit(200)
   );
-  return onSnapshot(q, (snap) => {
-    onUpdate(snap.docs.map((d) => d.data() as MeetingChatMessage));
-  });
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => d.data() as MeetingChatMessage));
+    },
+    (err) => {
+      handleFirestoreError(err, OperationType.LIST, `meetings/${meetingId}/chat`);
+    }
+  );
 }
 
-export async function sendChatMessage(params: {
+export async function createMeetingPoll(params: {
   meetingId: string;
-  senderId: string;
-  senderName: string;
-  senderRole: 'teacher' | 'student';
-  text: string;
+  question: string;
+  options: string[];
+  pinAuthProof: string;
 }): Promise<void> {
-  const clean = params.text.trim().slice(0, 1000);
-  if (!clean) return;
-  const id = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  await setDoc(doc(firestore, 'meetings', params.meetingId, 'chat', id), {
-    id,
-    senderId: params.senderId,
-    senderName: params.senderName.slice(0, 120),
-    senderRole: params.senderRole,
-    text: clean,
-    createdAtMs: Date.now(),
-    createdAt: serverTimestamp()
-  });
+  const id = `poll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanOpts = params.options.map((o) => o.trim()).filter(Boolean).slice(0, 10);
+  if (!params.question.trim() || cleanOpts.length < 2) return;
+  const path = `meetings/${params.meetingId}/polls/${id}`;
+  try {
+    await setDoc(doc(firestore, 'meetings', params.meetingId, 'polls', id), {
+      id,
+      question: params.question.trim().slice(0, 240),
+      options: cleanOpts,
+      votedBy: {},
+      isOpen: true,
+      pinAuthProof: params.pinAuthProof,
+      createdAtMs: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function voteMeetingPoll(
+  meetingId: string,
+  poll: MeetingPoll,
+  voterId: string,
+  optionIdx: number
+): Promise<void> {
+  const nextVoted = { ...poll.votedBy, [voterId]: optionIdx };
+  const path = `meetings/${meetingId}/polls/${poll.id}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', meetingId, 'polls', poll.id), {
+      votedBy: nextVoted,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleMeetingPollOpen(
+  meetingId: string,
+  pollId: string,
+  isOpen: boolean,
+  pinAuthProof: string
+): Promise<void> {
+  const path = `meetings/${meetingId}/polls/${pollId}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', meetingId, 'polls', pollId), {
+      isOpen,
+      pinAuthProof,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
 }
 
 export function subscribeMeetingPolls(
@@ -473,68 +411,18 @@ export function subscribeMeetingPolls(
 ): Unsubscribe {
   const q = query(
     collection(firestore, 'meetings', meetingId, 'polls'),
-    orderBy('createdAtMs', 'desc')
+    orderBy('createdAtMs', 'desc'),
+    limit(50)
   );
-  return onSnapshot(q, (snap) => {
-    onUpdate(snap.docs.map((d) => d.data() as MeetingPoll));
-  });
-}
-
-export async function createMeetingPoll(params: {
-  meetingId: string;
-  pinAuthProof: string;
-  question: string;
-  options: string[];
-}): Promise<void> {
-  const id = `poll_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  await setDoc(doc(firestore, 'meetings', params.meetingId, 'polls', id), {
-    id,
-    question: params.question.trim().slice(0, 240),
-    options: params.options.map((o) => o.trim().slice(0, 120)).filter(Boolean).slice(0, 10),
-    votedBy: {},
-    isOpen: true,
-    pinAuthProof: params.pinAuthProof,
-    createdAtMs: Date.now(),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
-}
-
-export async function voteMeetingPoll(params: {
-  meetingId: string;
-  pollId: string;
-  voterId: string;
-  optionIndex: number;
-}): Promise<void> {
-  await updateDoc(doc(firestore, 'meetings', params.meetingId, 'polls', params.pollId), {
-    [`votedBy.${params.voterId}`]: params.optionIndex,
-    updatedAt: serverTimestamp()
-  });
-}
-
-export async function closeMeetingPoll(params: {
-  meetingId: string;
-  pollId: string;
-  pinAuthProof: string;
-}): Promise<void> {
-  await updateDoc(doc(firestore, 'meetings', params.meetingId, 'polls', params.pollId), {
-    isOpen: false,
-    pinAuthProof: params.pinAuthProof,
-    updatedAt: serverTimestamp()
-  });
-}
-
-export function subscribeMeetingQuestions(
-  meetingId: string,
-  onUpdate: (items: MeetingQuestion[]) => void
-): Unsubscribe {
-  const q = query(
-    collection(firestore, 'meetings', meetingId, 'questions'),
-    orderBy('createdAtMs', 'desc')
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => d.data() as MeetingPoll));
+    },
+    (err) => {
+      handleFirestoreError(err, OperationType.LIST, `meetings/${meetingId}/polls`);
+    }
   );
-  return onSnapshot(q, (snap) => {
-    onUpdate(snap.docs.map((d) => d.data() as MeetingQuestion));
-  });
 }
 
 export async function submitMeetingQuestion(params: {
@@ -543,39 +431,83 @@ export async function submitMeetingQuestion(params: {
   authorName: string;
   text: string;
 }): Promise<void> {
-  const clean = params.text.trim().slice(0, 600);
-  if (!clean) return;
-  const id = `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  await setDoc(doc(firestore, 'meetings', params.meetingId, 'questions', id), {
-    id,
-    authorId: params.authorId,
-    authorName: params.authorName.slice(0, 120),
-    text: clean,
-    answered: false,
-    pinned: false,
-    createdAtMs: Date.now(),
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  });
+  const cleanText = params.text.trim().slice(0, 600);
+  if (!cleanText) return;
+  const id = `qa_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const path = `meetings/${params.meetingId}/questions/${id}`;
+  try {
+    await setDoc(doc(firestore, 'meetings', params.meetingId, 'questions', id), {
+      id,
+      authorId: params.authorId,
+      authorName: params.authorName.slice(0, 120) || 'Student',
+      text: cleanText,
+      answered: false,
+      pinned: false,
+      createdAtMs: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
 }
 
-export async function updateMeetingQuestionHost(params: {
-  meetingId: string;
-  questionId: string;
-  pinAuthProof: string;
-  answered?: boolean;
-  pinned?: boolean;
-}): Promise<void> {
-  const patch: Record<string, unknown> = {
-    pinAuthProof: params.pinAuthProof,
+export async function updateMeetingQuestion(
+  meetingId: string,
+  questionId: string,
+  patch: { answered?: boolean; pinned?: boolean },
+  pinAuthProof: string
+): Promise<void> {
+  const path = `meetings/${meetingId}/questions/${questionId}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', meetingId, 'questions', questionId), {
+      ...patch,
+      pinAuthProof,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeMeetingQuestions(
+  meetingId: string,
+  onUpdate: (questions: MeetingQuestion[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(firestore, 'meetings', meetingId, 'questions'),
+    orderBy('createdAtMs', 'desc'),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onUpdate(snap.docs.map((d) => d.data() as MeetingQuestion));
+    },
+    (err) => {
+      handleFirestoreError(err, OperationType.LIST, `meetings/${meetingId}/questions`);
+    }
+  );
+}
+
+export async function saveWhiteboardStrokes(
+  meetingId: string,
+  strokes: WhiteboardStroke[],
+  pinAuthProof?: string
+): Promise<void> {
+  const payload: Record<string, unknown> = {
+    strokes: strokes.slice(-500),
     updatedAt: serverTimestamp()
   };
-  if (params.answered !== undefined) patch.answered = params.answered;
-  if (params.pinned !== undefined) patch.pinned = params.pinned;
-  await updateDoc(
-    doc(firestore, 'meetings', params.meetingId, 'questions', params.questionId),
-    patch
-  );
+  if (pinAuthProof !== undefined) {
+    payload.pinAuthProof = pinAuthProof;
+  }
+  const path = `meetings/${meetingId}/whiteboard/main_board`;
+  try {
+    await setDoc(doc(firestore, 'meetings', meetingId, 'whiteboard', 'main_board'), payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
 }
 
 export function subscribeWhiteboard(
@@ -583,7 +515,7 @@ export function subscribeWhiteboard(
   onUpdate: (strokes: WhiteboardStroke[]) => void
 ): Unsubscribe {
   return onSnapshot(
-    doc(firestore, 'meetings', meetingId, 'whiteboard', 'board'),
+    doc(firestore, 'meetings', meetingId, 'whiteboard', 'main_board'),
     (snap) => {
       if (!snap.exists()) {
         onUpdate([]);
@@ -591,26 +523,10 @@ export function subscribeWhiteboard(
       }
       const data = snap.data();
       onUpdate(Array.isArray(data.strokes) ? (data.strokes as WhiteboardStroke[]) : []);
+    },
+    (err) => {
+      handleFirestoreError(err, OperationType.GET, `meetings/${meetingId}/whiteboard/main_board`);
     }
-  );
-}
-
-export async function saveWhiteboardStrokes(params: {
-  meetingId: string;
-  strokes: WhiteboardStroke[];
-  pinAuthProof?: string;
-}): Promise<void> {
-  const payload: Record<string, unknown> = {
-    strokes: params.strokes.slice(-500),
-    updatedAt: serverTimestamp()
-  };
-  if (params.pinAuthProof) {
-    payload.pinAuthProof = params.pinAuthProof;
-  }
-  await setDoc(
-    doc(firestore, 'meetings', params.meetingId, 'whiteboard', 'board'),
-    payload,
-    { merge: true }
   );
 }
 
@@ -622,28 +538,73 @@ export async function sendWebRtcSignal(params: {
   payload: string;
 }): Promise<void> {
   const id = `sig_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  await setDoc(doc(firestore, 'meetings', params.meetingId, 'signals', id), {
-    fromId: params.fromId,
-    toId: params.toId,
-    type: params.type,
-    payload: params.payload.slice(0, 25000),
-    createdAt: serverTimestamp()
-  });
+  const path = `meetings/${params.meetingId}/signals/${id}`;
+  try {
+    await setDoc(doc(firestore, 'meetings', params.meetingId, 'signals', id), {
+      fromId: params.fromId,
+      toId: params.toId,
+      type: params.type,
+      payload: params.payload.slice(0, 25000),
+      createdAt: serverTimestamp()
+    });
+  } catch {
+    // Ignore transient signaling errors
+  }
 }
 
 export function subscribeWebRtcSignals(
   meetingId: string,
-  myId: string,
-  onSignal: (packet: WebRtcSignalPacket) => void
+  myParticipantId: string,
+  onSignal: (signal: { id: string; fromId: string; toId: string; type: 'offer' | 'answer' | 'ice'; payload: string }) => void
 ): Unsubscribe {
-  return onSnapshot(collection(firestore, 'meetings', meetingId, 'signals'), (snap) => {
+  const q = query(collection(firestore, 'meetings', meetingId, 'signals'), limit(200));
+  return onSnapshot(q, (snap) => {
     snap.docChanges().forEach((change) => {
       if (change.type !== 'added') return;
-      const data = change.doc.data() as Omit<WebRtcSignalPacket, 'id'>;
-      if (data.toId === myId) {
+      const data = change.doc.data() as {
+        fromId: string;
+        toId: string;
+        type: 'offer' | 'answer' | 'ice';
+        payload: string;
+      };
+      if (data.toId === myParticipantId) {
         onSignal({ id: change.doc.id, ...data });
         void deleteDoc(change.doc.ref).catch(() => {});
       }
     });
+  });
+}
+
+export async function buildMeetingAttendanceSummary(params: {
+  meeting: LiveMeetingDoc;
+  enrolledStudents: Student[];
+}): Promise<MeetingAttendanceSummaryRow[]> {
+  const snap = await getDocs(
+    query(collection(firestore, 'meetings', params.meeting.meetingId, 'participants'), limit(200))
+  );
+  const byCode = new Map<string, number>();
+  snap.docs.forEach((d) => {
+    const data = d.data() as { participantId?: string; accumulatedSeconds?: number; role?: string };
+    if (data.role === 'student' && data.participantId) {
+      byCode.set(data.participantId.toUpperCase(), Number(data.accumulatedSeconds) || 0);
+    }
+  });
+
+  const endMs = params.meeting.endedAt || Date.now();
+  const totalMeetingSeconds = Math.max(60, Math.round((endMs - params.meeting.startedAt) / 1000));
+  const threshold = params.meeting.minAttendancePct || 75;
+
+  return params.enrolledStudents.map((student) => {
+    const accSec = byCode.get((student.uniqueCode || '').trim().toUpperCase()) || 0;
+    const pct = Math.min(100, Math.round((accSec / totalMeetingSeconds) * 100));
+    const suggestedStatus: AttendanceStatus = pct >= threshold ? 'PRESENT' : 'ABSENT';
+    return {
+      student,
+      accumulatedSeconds: accSec,
+      totalMeetingSeconds,
+      percentage: pct,
+      suggestedStatus,
+      selectedStatus: suggestedStatus
+    };
   });
 }

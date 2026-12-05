@@ -19,6 +19,7 @@ import {
   isValidTeacherEmail,
   normalizeTeacherEmail
 } from './utils/attendmarkHelpers';
+import { normalizePhoneNumberE164 } from './utils/otpVerification';
 import {
   connectCloudWorkspace,
   deleteCloudWorkspace,
@@ -166,11 +167,17 @@ export function App() {
     async (data: {
       name: string;
       email: string;
+      phoneE164: string;
       school: string;
       pin: string;
+      emailVerified: boolean;
+      phoneVerified: boolean;
+      emailVerifiedAt?: number;
+      phoneVerifiedAt?: number;
     }): Promise<string | null> => {
       const cleanName = data.name.trim();
       const cleanEmail = normalizeTeacherEmail(data.email);
+      const cleanPhone = normalizePhoneNumberE164(data.phoneE164);
       const cleanSchool = data.school.trim();
       const cleanPin = data.pin.trim();
 
@@ -180,8 +187,14 @@ export function App() {
       if (!isValidTeacherEmail(cleanEmail)) {
         return 'Please enter a valid Teacher Email ID (must contain @).';
       }
+      if (!cleanPhone) {
+        return 'Please enter a valid Teacher Phone Number with country code.';
+      }
       if (cleanPin.length < 6) {
         return 'Please choose a Password / PIN of at least 6 characters for secure account & email reset support.';
+      }
+      if (!data.emailVerified || !data.phoneVerified) {
+        return 'Both Email ID and Phone Number must be verified by OTP before creating a new account.';
       }
       const existing = savedAccounts.find(
         (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
@@ -195,9 +208,14 @@ export function App() {
         ...freshDb.profile,
         fullName: cleanName,
         email: cleanEmail,
+        phoneE164: cleanPhone,
         schoolName: cleanSchool,
         teacherPin: cleanPin,
-        workspaceCode: generateWorkspaceCode()
+        workspaceCode: generateWorkspaceCode(),
+        emailVerified: true,
+        phoneVerified: true,
+        emailVerifiedAt: data.emailVerifiedAt || Date.now(),
+        phoneVerifiedAt: data.phoneVerifiedAt || Date.now()
       };
 
       try {
@@ -205,30 +223,12 @@ export function App() {
         setDb(cloudDb);
         setSessionState({ role: 'teacher', teacherEmail: cleanEmail, workspaceCode });
         showToast(
-          `Workspace ${workspaceCode} created and synced! Welcome, ${cleanName}!`,
+          `Verified workspace ${workspaceCode} created and synced! Welcome, ${cleanName}!`,
           'success'
         );
         return null;
       } catch (err) {
-        const msg = formatCloudErrorMessage(err);
-        if (msg.includes('already exists')) {
-          return msg;
-        }
-        // Offline-first fallback: allow registration locally and sync when online
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          setDb(freshDb);
-          setSessionState({
-            role: 'teacher',
-            teacherEmail: cleanEmail,
-            workspaceCode: freshDb.profile.workspaceCode
-          });
-          showToast(
-            `Offline account created (${freshDb.profile.workspaceCode}). Will sync when online.`,
-            'warning'
-          );
-          return null;
-        }
-        return msg;
+        return formatCloudErrorMessage(err);
       }
     },
     [savedAccounts, showToast]
