@@ -9,6 +9,7 @@ import {
   Hand,
   HelpCircle,
   Lock,
+  Maximize2,
   MessageSquare,
   Mic,
   MicOff,
@@ -17,6 +18,8 @@ import {
   PanelRightOpen,
   PenTool,
   PhoneOff,
+  Pin,
+  RotateCw,
   Send,
   Settings,
   ShieldAlert,
@@ -192,6 +195,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   );
   const [camOff, setCamOff] = useState(false);
   const [handRaised, setHandRaised] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+  const [isRotated, setIsRotated] = useState(false);
+  const [pinnedId, setPinnedId] = useState<string | null>(null);
 
   const [rawStream, setRawStream] = useState<MediaStream | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -1391,6 +1397,15 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   const waitingStudents = participants.filter((p) => p.lobbyStatus === 'waiting');
   const admittedParticipants = participants.filter((p) => p.lobbyStatus === 'admitted');
+  const sortedAdmittedParticipants = useMemo(() => {
+    return [...admittedParticipants].sort((a, b) => {
+      if (pinnedId === a.participantId) return -1;
+      if (pinnedId === b.participantId) return 1;
+      const aHand = a.handRaisedAt || 0;
+      const bHand = b.handRaisedAt || 0;
+      return bHand - aHand;
+    });
+  }, [admittedParticipants, pinnedId]);
   const hasVideoTrack = Boolean(localStream && localStream.getVideoTracks().length > 0);
   const hasAudioTrack = Boolean(localStream && localStream.getAudioTracks().length > 0);
 
@@ -1421,7 +1436,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 bg-slate-950 text-white z-50 flex flex-col">
+    <div className={`fixed inset-0 bg-slate-950 text-white z-50 flex flex-col transition-transform ${isRotated ? 'rotate-90 scale-[0.88] origin-center' : ''}`}>
       {/* Top Bar */}
       <header className="h-14 px-4 border-b border-slate-800 bg-slate-900/90 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center space-x-3 min-w-0">
@@ -1486,6 +1501,34 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           >
             <Settings className="w-3.5 h-3.5 text-indigo-400" />
             <span className="hidden sm:inline">Settings</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen().catch(() => {});
+                setIsFullScreen(true);
+              } else {
+                document.exitFullscreen().catch(() => {});
+                setIsFullScreen(false);
+              }
+            }}
+            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition"
+            title="Toggle Full Screen"
+            aria-label="Toggle Full Screen"
+          >
+            <Maximize2 className="w-4 h-4 text-sky-400" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsRotated((r) => !r)}
+            className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition block sm:hidden"
+            title="Rotate Screen"
+            aria-label="Rotate Screen"
+          >
+            <RotateCw className="w-4 h-4 text-amber-400" />
           </button>
 
           <button
@@ -1664,9 +1707,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             <div className="flex-1 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3 overflow-y-auto content-start">
               {/* Self tile */}
               <div
-                className={`relative rounded-2xl overflow-hidden flex items-center justify-center border transition-colors ${
-                  isScreenSharing
-                    ? 'col-span-full min-h-[280px] sm:min-h-[380px] bg-slate-950 border-indigo-500/60 shadow-xl'
+                className={`relative rounded-3xl overflow-hidden flex items-center justify-center border transition-all ${
+                  isScreenSharing || pinnedId === 'self'
+                    ? 'col-span-full min-h-[320px] sm:min-h-[460px] bg-slate-950 border-indigo-500/60 shadow-xl'
                     : cameraBg === 'translucent' && !camOff && hasVideoTrack
                       ? 'min-h-[180px] bg-white/10 backdrop-blur-xl border-white/30 shadow-lg shadow-indigo-500/10'
                       : 'min-h-[180px] bg-slate-900 border-slate-800'
@@ -1719,6 +1762,21 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   )
                 )}
 
+                {role === 'student' && handRaised && !isScreenSharing && (
+                  <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[11px] font-extrabold flex items-center space-x-1 shadow">
+                    <span>✋ Hand Raised</span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setPinnedId(pinnedId === 'self' ? null : 'self')}
+                  className="absolute top-2.5 right-2.5 p-1.5 rounded-xl bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
+                  title={pinnedId === 'self' ? 'Unpin' : 'Pin to Full Screen'}
+                >
+                  <Pin className={`w-3.5 h-3.5 ${pinnedId === 'self' ? 'text-indigo-400 rotate-45' : ''}`} />
+                </button>
+
                 <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-semibold flex items-center space-x-1.5">
                   <span>
                     {participantName} (You{role === 'teacher' ? ' · Host' : ''})
@@ -1728,7 +1786,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               </div>
 
               {/* Other admitted participants */}
-              {admittedParticipants
+              {sortedAdmittedParticipants
                 .filter((p) => p.participantId !== participantId)
                 .map((p) => (
                   <RemoteParticipantTile
@@ -1737,13 +1795,15 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     stream={remoteStreams[p.participantId]}
                     isPresentingScreen={Boolean(remoteScreenSharing[p.participantId])}
                     speakerDeviceId={selectedSpeakerId}
+                    isPinned={pinnedId === p.participantId}
+                    onPin={() => setPinnedId(pinnedId === p.participantId ? null : p.participantId)}
                   />
                 ))}
             </div>
           )}
 
           {/* Bottom Media Controls */}
-          <div className="relative flex flex-wrap items-center justify-center gap-2 sm:gap-2.5 py-1">
+          <div className="fixed bottom-0 left-0 right-0 z-50 bg-slate-900/95 backdrop-blur-md border-t border-slate-800 p-2.5 sm:p-3 sm:relative sm:bottom-auto sm:bg-transparent sm:border-0 shadow-2xl flex flex-wrap items-center justify-center gap-2 sm:gap-2.5 py-1">
             {showCameraEffects && (
               <div className="absolute bottom-full mb-2.5 left-1/2 -translate-x-1/2 w-[min(94vw,26rem)] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl p-4 space-y-3.5 z-30">
                 <div className="flex items-center justify-between">
@@ -1913,7 +1973,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     : 'bg-slate-800 hover:bg-slate-700 text-white'
                 }`}
               >
-                <Hand className="w-4 h-4" />
+                <span className="text-sm">✋</span>
                 <span>{handRaised ? 'Lower Hand' : 'Raise Hand'}</span>
               </button>
             )}
@@ -2426,7 +2486,9 @@ const RemoteParticipantTile: React.FC<{
   stream?: MediaStream;
   isPresentingScreen?: boolean;
   speakerDeviceId?: string;
-}> = ({ participant, stream, isPresentingScreen = false, speakerDeviceId = '' }) => {
+  isPinned?: boolean;
+  onPin: () => void;
+}> = ({ participant, stream, isPresentingScreen = false, speakerDeviceId = '', isPinned = false, onPin }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   useEffect(() => {
@@ -2448,9 +2510,9 @@ const RemoteParticipantTile: React.FC<{
 
   return (
     <div
-      className={`relative border rounded-2xl overflow-hidden flex items-center justify-center ${
-        isPresentingScreen
-          ? 'col-span-full min-h-[280px] sm:min-h-[380px] bg-slate-950 border-indigo-500/60 shadow-xl'
+      className={`relative border rounded-3xl overflow-hidden flex items-center justify-center transition-all ${
+        isPresentingScreen || isPinned
+          ? 'col-span-full min-h-[320px] sm:min-h-[460px] bg-slate-950 border-indigo-500/60 shadow-xl'
           : 'min-h-[180px] bg-slate-900 border-slate-800'
       }`}
     >
@@ -2477,6 +2539,19 @@ const RemoteParticipantTile: React.FC<{
           <span>{participant.name} is presenting screen</span>
         </div>
       )}
+      {participant.handRaisedAt > 0 && !isPresentingScreen && (
+        <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-amber-500 text-slate-950 text-[11px] font-extrabold flex items-center space-x-1 shadow">
+          <span>✋ Hand Raised</span>
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={onPin}
+        className="absolute top-2.5 right-2.5 p-1.5 rounded-xl bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
+        title={isPinned ? 'Unpin' : 'Pin to Full Screen'}
+      >
+        <Pin className={`w-3.5 h-3.5 ${isPinned ? 'text-indigo-400 rotate-45' : ''}`} />
+      </button>
       <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-slate-950/75 text-xs font-semibold flex items-center space-x-1.5">
         <span>
           {participant.name}
