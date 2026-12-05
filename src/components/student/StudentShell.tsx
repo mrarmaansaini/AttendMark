@@ -14,15 +14,12 @@ import {
   Megaphone,
   Printer,
   RefreshCw,
-  Share2,
   ShieldCheck,
-  User,
-  Video
+  User
 } from 'lucide-react';
 import {
   AttendanceStatus,
   AttendMarkDb,
-  LiveMeetingDoc,
   ReportCardData,
   StudentPassPayload,
   StudentPortalContext,
@@ -36,8 +33,6 @@ import {
   formatCloudErrorMessage,
   subscribeStudentPass
 } from '../../utils/cloudSync';
-import { fetchMeetingDoc } from '../../utils/liveMeetingSync';
-import { LiveClassroomRoom } from '../live/LiveClassroomRoom';
 import { saveStoredStudentPass } from '../../utils/storage';
 import { PWAInstallButton } from '../PWAInstallButton';
 
@@ -189,8 +184,6 @@ export const StudentShell: React.FC<StudentShellProps> = ({
     onOpenReportCard(report);
   };
 
-  const [activeLiveRoom, setActiveLiveRoom] = useState<LiveMeetingDoc | null>(null);
-
   const handleCopyUniqueCode = async () => {
     try {
       await navigator.clipboard.writeText(ctx.student.uniqueCode);
@@ -198,31 +191,6 @@ export const StudentShell: React.FC<StudentShellProps> = ({
     } catch {
       showToast(`Unique Student ID: ${ctx.student.uniqueCode}`, 'info');
     }
-  };
-
-  const handleShareStudentId = async () => {
-    const code = (ctx.student.uniqueCode || '').trim().toUpperCase();
-    if (!code) return;
-    const portalUrl = typeof window !== 'undefined' ? window.location.origin : '';
-    const shareText = `AttendMark v3.0 Student Access\nStudent: ${ctx.student.name} (Roll ${
-      ctx.student.rollNo
-    }, ${ctx.cls.name})\nPermanent Student ID: ${code}\n${
-      portalUrl ? `Portal: ${portalUrl}\n` : ''
-    }Open AttendMark -> Student Mode and enter this ID to view attendance, marks, and join live classes.`;
-
-    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-      try {
-        await navigator.share({
-          title: `AttendMark ID - ${ctx.student.name}`,
-          text: shareText
-        });
-        return;
-      } catch (err) {
-        if ((err as { name?: string })?.name === 'AbortError') return;
-      }
-    }
-
-    await handleCopyUniqueCode();
   };
 
   const handleImportJson = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -315,12 +283,6 @@ export const StudentShell: React.FC<StudentShellProps> = ({
       label: 'My Dashboard',
       mobLabel: 'Home',
       icon: <LayoutDashboard className="w-4 h-4" />
-    },
-    {
-      id: 'live',
-      label: 'Live Class',
-      mobLabel: 'Live',
-      icon: <Video className="w-4 h-4" />
     },
     {
       id: 'attendance',
@@ -468,40 +430,6 @@ export const StudentShell: React.FC<StudentShellProps> = ({
           {/* 1. STUDENT DASHBOARD */}
           {activeTab === 'dashboard' && (
             <div className="space-y-6">
-              {ctx.activeMeeting?.status === 'live' && (
-                <div className="bg-gradient-to-r from-rose-600 via-indigo-600 to-violet-700 rounded-3xl p-5 text-white shadow-xl flex items-center justify-between gap-4 animate-pulse">
-                  <div className="flex items-center space-x-3">
-                    <div className="w-12 h-12 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
-                      <Video className="w-6 h-6 animate-bounce" />
-                    </div>
-                    <div>
-                      <span className="text-[10px] font-extrabold uppercase px-2 py-0.5 bg-white/25 rounded-md">
-                        Live Class Now
-                      </span>
-                      <h3 className="text-lg font-bold mt-1">{ctx.activeMeeting.title}</h3>
-                      <p className="text-xs text-rose-100">
-                        {ctx.activeMeeting.className} &middot; Host is live
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!ctx.activeMeeting) return;
-                      const docData = await fetchMeetingDoc(ctx.activeMeeting.meetingId);
-                      if (docData) {
-                        setActiveLiveRoom(docData);
-                      } else {
-                        showToast('Could not load live meeting details.', 'error');
-                      }
-                    }}
-                    className="px-5 py-3 bg-white text-rose-700 hover:bg-rose-50 text-xs font-extrabold rounded-2xl shadow-lg transition whitespace-nowrap"
-                  >
-                    Join Live Class
-                  </button>
-                </div>
-              )}
-
               <div className="bg-gradient-to-r from-sky-600 via-indigo-700 to-violet-700 rounded-3xl p-6 text-white shadow-lg flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <span className="text-[11px] font-bold text-sky-200 font-mono">
@@ -619,84 +547,6 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                 </div>
               </div>
             </div>
-          )}
-
-          {/* 1.5 LIVE CLASS TAB */}
-          {activeTab === 'live' && (
-            <div className="space-y-6 max-w-3xl">
-              <div>
-                <h1 className="text-2xl font-bold text-slate-900">Live Classroom</h1>
-                <p className="text-sm text-slate-500">
-                  Join live video lectures, interactive whiteboard, polls, Q&amp;A, and auto 75% attendance tracking.
-                </p>
-              </div>
-
-              {ctx.activeMeeting?.status === 'live' ? (
-                <div className="bg-gradient-to-r from-rose-600 via-indigo-600 to-violet-700 rounded-3xl p-6 text-white shadow-xl space-y-4">
-                  <div className="flex items-center space-x-3">
-                    <div className="w-12 h-12 rounded-2xl bg-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
-                      <Video className="w-6 h-6 animate-bounce" />
-                    </div>
-                    <div>
-                      <span className="text-[10px] font-extrabold uppercase px-2.5 py-0.5 bg-white/25 rounded-md">
-                        Active Live Class
-                      </span>
-                      <h3 className="text-xl font-bold mt-1">{ctx.activeMeeting.title}</h3>
-                      <p className="text-xs text-rose-100">
-                        {ctx.activeMeeting.className} &middot; Started at{' '}
-                        {new Date(ctx.activeMeeting.startedAt).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit'
-                        })}
-                      </p>
-                    </div>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!ctx.activeMeeting) return;
-                      const docData = await fetchMeetingDoc(ctx.activeMeeting.meetingId);
-                      if (docData) {
-                        setActiveLiveRoom(docData);
-                      } else {
-                        showToast('Could not load live meeting details.', 'error');
-                      }
-                    }}
-                    className="w-full py-3.5 bg-white text-rose-700 hover:bg-rose-50 text-sm font-extrabold rounded-2xl shadow-lg transition flex items-center justify-center space-x-2"
-                  >
-                    <Video className="w-4 h-4" />
-                    <span>Join Live Class Room Now</span>
-                  </button>
-                </div>
-              ) : (
-                <div className="bg-white rounded-3xl border border-slate-200 p-8 text-center space-y-4 shadow-sm">
-                  <div className="w-16 h-16 mx-auto rounded-3xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
-                    <Video className="w-8 h-8" />
-                  </div>
-                  <h3 className="text-lg font-bold text-slate-900">No Active Live Class Right Now</h3>
-                  <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
-                    When your teacher starts a live class, a notification and one-tap join button will appear here automatically.
-                  </p>
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeLiveRoom && (
-            <LiveClassroomRoom
-              role="student"
-              initialMeeting={activeLiveRoom}
-              participantId={ctx.student.uniqueCode.trim().toUpperCase()}
-              participantName={ctx.student.name}
-              participantRollNo={ctx.student.rollNo}
-              studentRecord={ctx.student}
-              onExitRoom={() => {
-                setActiveLiveRoom(null);
-                onRefreshPass();
-              }}
-              showToast={showToast}
-            />
           )}
 
           {/* 2. STUDENT ATTENDANCE */}
@@ -1091,26 +941,14 @@ export const StudentShell: React.FC<StudentShellProps> = ({
                       {ctx.student.name}
                     </h3>
                   </div>
-                  <div className="flex items-center space-x-2 self-start sm:self-auto">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyUniqueCode()}
-                      className="px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 font-mono font-extrabold text-xs rounded-xl border border-sky-200 transition flex items-center space-x-1.5"
-                      title="Copy Permanent ID"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>{ctx.student.uniqueCode}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleShareStudentId()}
-                      className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-xs rounded-xl border border-indigo-200 transition flex items-center space-x-1"
-                      title="Share Permanent Student ID"
-                    >
-                      <Share2 className="w-3.5 h-3.5" />
-                      <span>Share ID</span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUniqueCode()}
+                    className="px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 font-mono font-extrabold text-xs rounded-xl border border-sky-200 transition flex items-center space-x-1.5 self-start sm:self-auto"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>{ctx.student.uniqueCode}</span>
+                  </button>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">

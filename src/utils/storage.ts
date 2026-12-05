@@ -555,9 +555,7 @@ export function buildStudentPortalContext(
       notices: pass.notices || [],
       overallRank: pass.overallRank || 1,
       totalStudents: pass.totalStudents || 1,
-      examRanksByExamId,
-      workspaceCode: pass.workspaceCode,
-      activeMeeting: pass.activeMeeting ?? null
+      examRanksByExamId
     };
   }
 

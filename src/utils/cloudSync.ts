@@ -250,7 +250,7 @@ async function syncStudentPassesToCloud(
     const batch = writeBatch(firestore);
     chunk.forEach((item) => {
       const ref = doc(firestore, 'studentPasses', item.code);
-      batch.set(ref, item.data, { merge: true });
+      batch.set(ref, item.data);
     });
     try {
       await batch.commit();
@@ -808,11 +808,7 @@ export async function fetchStudentPassFromCloud(
       overallRank: Number(data.overallRank) || 1,
       totalStudents: Number(data.totalStudents) || 1,
       studentAttendance: data.studentAttendance || {},
-      notices: Array.isArray(data.notices) ? data.notices : [],
-      activeMeeting:
-        data.activeMeeting && typeof data.activeMeeting === 'object'
-          ? (data.activeMeeting as StudentPassPayload['activeMeeting'])
-          : null
+      notices: Array.isArray(data.notices) ? data.notices : []
     };
     saveStoredStudentPass(passPayload);
     return { status: 'found', pass: passPayload };
@@ -868,11 +864,7 @@ export function subscribeStudentPass(
         overallRank: Number(data.overallRank) || 1,
         totalStudents: Number(data.totalStudents) || 1,
         studentAttendance: data.studentAttendance || {},
-        notices: Array.isArray(data.notices) ? data.notices : [],
-        activeMeeting:
-          data.activeMeeting && typeof data.activeMeeting === 'object'
-            ? (data.activeMeeting as StudentPassPayload['activeMeeting'])
-            : null
+        notices: Array.isArray(data.notices) ? data.notices : []
       };
       saveStoredStudentPass(passPayload);
       onUpdate(passPayload);

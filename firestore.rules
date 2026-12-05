@@ -180,7 +180,6 @@ service cloud.firestore {
           'totalStudents',
           'studentAttendance',
           'notices',
-          'activeMeeting',
           'updatedAt'
         ])
         && data.type == 'attendmark_student_pass_v2'
@@ -198,25 +197,21 @@ service cloud.firestore {
         && data.totalStudents is number && data.totalStudents >= 1
         && data.studentAttendance is map
         && data.notices is list && data.notices.size() <= 200 && (data.notices.size() == 0 || data.notices[0] is map)
-        && (!('activeMeeting' in data) || data.activeMeeting == null || data.activeMeeting is map)
         && data.updatedAt is timestamp;
     }
 
     function isVerifiedWorkspaceEmailOwner(wsData) {
       return request.auth != null
+        && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && request.auth.token.email.lower() == wsData.teacherEmail.lower();
     }
 
     function canMutateStudentPassForWorkspace(data) {
-      let wsRef = /databases/$(database)/documents/workspaces/$(data.workspaceCode);
-      let ws = exists(wsRef) ? get(wsRef).data : getAfter(wsRef).data;
-      return (exists(wsRef) || existsAfter(wsRef))
-        && (
-          !ws.hasPin
-          || ('pinAuthProof' in data && data.pinAuthProof == ws.pinHash)
-          || isVerifiedWorkspaceEmailOwner(ws)
-        );
+      let wsAfter = getAfter(/databases/$(database)/documents/workspaces/$(data.workspaceCode)).data;
+      return !wsAfter.hasPin
+        || ('pinAuthProof' in data && data.pinAuthProof == wsAfter.pinHash)
+        || isVerifiedWorkspaceEmailOwner(wsAfter);
     }
 
     // ---------------- Collection Rules ----------------
@@ -324,8 +319,7 @@ service cloud.firestore {
         && isValidStudentPass(incoming())
         && incoming().uniqueCode == uniqueCode
         && incoming().updatedAt == request.time
-        && (exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode))
-          || existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode)))
+        && existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode))
         && canMutateStudentPassForWorkspace(incoming());
 
       allow update: if isValidStudentCode(uniqueCode)
@@ -333,8 +327,7 @@ service cloud.firestore {
         && incoming().uniqueCode == existing().uniqueCode
         && incoming().workspaceCode == existing().workspaceCode
         && incoming().updatedAt == request.time
-        && (exists(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode))
-          || existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode)))
+        && existsAfter(/databases/$(database)/documents/workspaces/$(incoming().workspaceCode))
         && canMutateStudentPassForWorkspace(incoming())
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'pinAuthProof',
@@ -349,424 +342,12 @@ service cloud.firestore {
           'totalStudents',
           'studentAttendance',
           'notices',
-          'activeMeeting',
           'updatedAt'
         ]);
 
       allow delete: if isValidStudentCode(uniqueCode)
         && (!exists(/databases/$(database)/documents/workspaces/$(existing().workspaceCode))
           || !get(/databases/$(database)/documents/workspaces/$(existing().workspaceCode)).data.hasPin);
-    }
-
-    // ---------------- Live Classroom Helpers ----------------
-    function isValidMeetingId(id) {
-      return id is string && id.size() >= 6 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
-    }
-
-    function isValidParticipantId(id) {
-      return id is string && id.size() >= 3 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
-    }
-
-    function isAuthorizedWorkspaceHost(wsCode, pinProof) {
-      let wsRef = /databases/$(database)/documents/workspaces/$(wsCode);
-      let ws = exists(wsRef) ? get(wsRef).data : getAfter(wsRef).data;
-      return (exists(wsRef) || existsAfter(wsRef))
-        && (
-          !ws.hasPin
-          || (pinProof is string && pinProof.size() == 64 && pinProof == ws.pinHash)
-          || isVerifiedWorkspaceEmailOwner(ws)
-          || (request.auth != null && request.auth.token.email is string && request.auth.token.email.lower() == ws.teacherEmail.lower())
-        );
-    }
-
-    function getMeetingData(mId) {
-      let mRef = /databases/$(database)/documents/meetings/$(mId);
-      return exists(mRef) ? get(mRef).data : getAfter(mRef).data;
-    }
-
-    function isValidMeetingDoc(data) {
-      return data.keys().hasAll([
-          'meetingId',
-          'workspaceCode',
-          'classId',
-          'className',
-          'title',
-          'hostName',
-          'hostIdentity',
-          'status',
-          'startedAt',
-          'endedAt',
-          'minAttendancePct',
-          'waitingRoomEnabled',
-          'lectureMode',
-          'locked',
-          'allowWhiteboardDraw',
-          'muteAllCounter',
-          'kickedCodes',
-          'activeStageMode',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'meetingId',
-          'workspaceCode',
-          'pinAuthProof',
-          'classId',
-          'className',
-          'title',
-          'hostName',
-          'hostIdentity',
-          'status',
-          'startedAt',
-          'endedAt',
-          'minAttendancePct',
-          'waitingRoomEnabled',
-          'lectureMode',
-          'locked',
-          'allowWhiteboardDraw',
-          'muteAllCounter',
-          'kickedCodes',
-          'activeStageMode',
-          'createdAt',
-          'updatedAt'
-        ])
-        && isValidMeetingId(data.meetingId)
-        && isValidWorkspaceId(data.workspaceCode)
-        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
-        && data.classId is string && data.classId.size() >= 1 && data.classId.size() <= 64
-        && data.className is string && data.className.size() >= 1 && data.className.size() <= 120
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
-        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 120
-        && isValidParticipantId(data.hostIdentity)
-        && data.status in ['live', 'ended']
-        && data.startedAt is number
-        && data.endedAt is number
-        && data.minAttendancePct is number && data.minAttendancePct >= 1 && data.minAttendancePct <= 100
-        && data.waitingRoomEnabled is bool
-        && data.lectureMode is bool
-        && data.locked is bool
-        && data.allowWhiteboardDraw is bool
-        && data.muteAllCounter is number && data.muteAllCounter >= 0
-        && data.kickedCodes is list && data.kickedCodes.size() <= 500
-        && data.activeStageMode in ['grid', 'whiteboard']
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidParticipantDoc(data) {
-      return data.keys().hasAll([
-          'participantId',
-          'name',
-          'rollNo',
-          'role',
-          'lobbyStatus',
-          'micMuted',
-          'camOff',
-          'handRaisedAt',
-          'joinedAt',
-          'lastHeartbeatAt',
-          'accumulatedSeconds',
-          'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'participantId',
-          'name',
-          'rollNo',
-          'role',
-          'lobbyStatus',
-          'micMuted',
-          'camOff',
-          'handRaisedAt',
-          'joinedAt',
-          'lastHeartbeatAt',
-          'accumulatedSeconds',
-          'pinAuthProof',
-          'updatedAt'
-        ])
-        && isValidParticipantId(data.participantId)
-        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
-        && data.rollNo is string && data.rollNo.size() <= 32
-        && data.role in ['teacher', 'student']
-        && data.lobbyStatus in ['waiting', 'admitted', 'denied', 'kicked']
-        && data.micMuted is bool
-        && data.camOff is bool
-        && data.handRaisedAt is number
-        && data.joinedAt is number
-        && data.lastHeartbeatAt is number
-        && data.accumulatedSeconds is number && data.accumulatedSeconds >= 0 && data.accumulatedSeconds <= 43200
-        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidChatDoc(data) {
-      return data.keys().hasAll(['id', 'senderId', 'senderName', 'senderRole', 'text', 'createdAtMs', 'createdAt'])
-        && data.keys().hasOnly(['id', 'senderId', 'senderName', 'senderRole', 'text', 'createdAtMs', 'createdAt'])
-        && isValidMeetingId(data.id)
-        && isValidParticipantId(data.senderId)
-        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
-        && data.senderRole in ['teacher', 'student']
-        && data.text is string && data.text.size() >= 1 && data.text.size() <= 1000
-        && data.createdAtMs is number
-        && data.createdAt is timestamp;
-    }
-
-    function isValidPollDoc(data) {
-      return data.keys().hasAll(['id', 'question', 'options', 'votedBy', 'isOpen', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'question', 'options', 'votedBy', 'isOpen', 'pinAuthProof', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && isValidMeetingId(data.id)
-        && data.question is string && data.question.size() >= 1 && data.question.size() <= 240
-        && data.options is list && data.options.size() >= 2 && data.options.size() <= 10 && data.options[0] is string
-        && data.votedBy is map
-        && data.isOpen is bool
-        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
-        && data.createdAtMs is number
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidQuestionDoc(data) {
-      return data.keys().hasAll(['id', 'authorId', 'authorName', 'text', 'answered', 'pinned', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'authorId', 'authorName', 'text', 'answered', 'pinned', 'pinAuthProof', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && isValidMeetingId(data.id)
-        && isValidParticipantId(data.authorId)
-        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 120
-        && data.text is string && data.text.size() >= 1 && data.text.size() <= 600
-        && data.answered is bool
-        && data.pinned is bool
-        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
-        && data.createdAtMs is number
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidWhiteboardDoc(data) {
-      return data.keys().hasAll(['strokes', 'updatedAt'])
-        && data.keys().hasOnly(['strokes', 'pinAuthProof', 'updatedAt'])
-        && data.strokes is list && data.strokes.size() <= 500
-        && (data.strokes.size() == 0 || data.strokes[0] is map)
-        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
-        && data.updatedAt is timestamp;
-    }
-
-    function isValidSignalDoc(data) {
-      return data.keys().hasAll(['fromId', 'toId', 'type', 'payload', 'createdAt'])
-        && data.keys().hasOnly(['fromId', 'toId', 'type', 'payload', 'createdAt'])
-        && isValidParticipantId(data.fromId)
-        && isValidParticipantId(data.toId)
-        && data.type in ['offer', 'answer', 'ice']
-        && data.payload is string && data.payload.size() >= 1 && data.payload.size() <= 25000
-        && data.createdAt is timestamp;
-    }
-
-    // ---------------- Live Classroom Rules ----------------
-    match /meetings/{meetingId} {
-      allow list: if false;
-      allow get: if isValidMeetingId(meetingId);
-
-      allow create: if isValidMeetingId(meetingId)
-        && isValidMeetingDoc(incoming())
-        && incoming().meetingId == meetingId
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isAuthorizedWorkspaceHost(incoming().workspaceCode, incoming().pinAuthProof);
-
-      allow update: if isValidMeetingId(meetingId)
-        && isValidMeetingDoc(incoming())
-        && incoming().meetingId == existing().meetingId
-        && incoming().workspaceCode == existing().workspaceCode
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && isAuthorizedWorkspaceHost(existing().workspaceCode, incoming().pinAuthProof)
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'pinAuthProof',
-          'title',
-          'status',
-          'endedAt',
-          'waitingRoomEnabled',
-          'lectureMode',
-          'locked',
-          'allowWhiteboardDraw',
-          'muteAllCounter',
-          'kickedCodes',
-          'activeStageMode',
-          'updatedAt'
-        ]);
-
-      allow delete: if false;
-
-      match /participants/{participantId} {
-        allow read: if isValidMeetingId(meetingId);
-
-        allow create: if isValidMeetingId(meetingId)
-          && isValidParticipantId(participantId)
-          && isValidParticipantDoc(incoming())
-          && incoming().participantId == participantId
-          && incoming().updatedAt == request.time
-          && (exists(/databases/$(database)/documents/meetings/$(meetingId))
-            || existsAfter(/databases/$(database)/documents/meetings/$(meetingId)))
-          && (
-            (
-              incoming().role == 'teacher'
-              && isAuthorizedWorkspaceHost(
-                getMeetingData(meetingId).workspaceCode,
-                incoming().pinAuthProof
-              )
-            )
-            || (
-              incoming().role == 'student'
-              && isValidStudentCode(participantId)
-              && exists(/databases/$(database)/documents/studentPasses/$(participantId))
-              && !get(/databases/$(database)/documents/studentPasses/$(participantId)).data.revoked
-              && get(/databases/$(database)/documents/studentPasses/$(participantId)).data.workspaceCode
-                == getMeetingData(meetingId).workspaceCode
-              && !getMeetingData(meetingId).locked
-              && !(participantId in getMeetingData(meetingId).kickedCodes)
-              && (
-                !getMeetingData(meetingId).waitingRoomEnabled
-                ? incoming().lobbyStatus == 'admitted'
-                : incoming().lobbyStatus == 'waiting'
-              )
-            )
-          );
-
-        allow update: if isValidMeetingId(meetingId)
-          && isValidParticipantId(participantId)
-          && isValidParticipantDoc(incoming())
-          && incoming().participantId == existing().participantId
-          && incoming().role == existing().role
-          && incoming().updatedAt == request.time
-          && (exists(/databases/$(database)/documents/meetings/$(meetingId))
-            || existsAfter(/databases/$(database)/documents/meetings/$(meetingId)))
-          && (
-            isAuthorizedWorkspaceHost(
-              getMeetingData(meetingId).workspaceCode,
-              incoming().pinAuthProof
-            )
-            || (
-              existing().role == 'student'
-              && isValidStudentCode(participantId)
-              && existing().lobbyStatus != 'kicked'
-              && existing().lobbyStatus != 'denied'
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'micMuted',
-                'camOff',
-                'handRaisedAt',
-                'lastHeartbeatAt',
-                'accumulatedSeconds',
-                'updatedAt'
-              ])
-            )
-          );
-
-        allow delete: if false;
-      }
-
-      match /chat/{messageId} {
-        allow read: if isValidMeetingId(meetingId);
-        allow create: if isValidMeetingId(meetingId)
-          && isValidMeetingId(messageId)
-          && isValidChatDoc(incoming())
-          && incoming().id == messageId
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId));
-        allow update, delete: if false;
-      }
-
-      match /polls/{pollId} {
-        allow read: if isValidMeetingId(meetingId);
-        allow create: if isValidMeetingId(meetingId)
-          && isValidMeetingId(pollId)
-          && isValidPollDoc(incoming())
-          && incoming().id == pollId
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId))
-          && isAuthorizedWorkspaceHost(
-            get(/databases/$(database)/documents/meetings/$(meetingId)).data.workspaceCode,
-            incoming().pinAuthProof
-          );
-
-        allow update: if isValidMeetingId(meetingId)
-          && isValidMeetingId(pollId)
-          && isValidPollDoc(incoming())
-          && incoming().id == existing().id
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId))
-          && (
-            (
-              isAuthorizedWorkspaceHost(
-                get(/databases/$(database)/documents/meetings/$(meetingId)).data.workspaceCode,
-                incoming().pinAuthProof
-              )
-              && incoming().diff(existing()).affectedKeys().hasOnly(['isOpen', 'pinAuthProof', 'updatedAt'])
-            )
-            || (
-              existing().isOpen
-              && incoming().diff(existing()).affectedKeys().hasOnly(['votedBy', 'updatedAt'])
-            )
-          );
-
-        allow delete: if false;
-      }
-
-      match /questions/{questionId} {
-        allow read: if isValidMeetingId(meetingId);
-        allow create: if isValidMeetingId(meetingId)
-          && isValidMeetingId(questionId)
-          && isValidQuestionDoc(incoming())
-          && incoming().id == questionId
-          && !incoming().answered
-          && !incoming().pinned
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId));
-
-        allow update: if isValidMeetingId(meetingId)
-          && isValidMeetingId(questionId)
-          && isValidQuestionDoc(incoming())
-          && incoming().id == existing().id
-          && incoming().authorId == existing().authorId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId))
-          && isAuthorizedWorkspaceHost(
-            get(/databases/$(database)/documents/meetings/$(meetingId)).data.workspaceCode,
-            incoming().pinAuthProof
-          )
-          && incoming().diff(existing()).affectedKeys().hasOnly(['answered', 'pinned', 'pinAuthProof', 'updatedAt']);
-
-        allow delete: if false;
-      }
-
-      match /whiteboard/{boardId} {
-        allow read: if isValidMeetingId(meetingId);
-        allow create, update: if isValidMeetingId(meetingId)
-          && isValidMeetingId(boardId)
-          && isValidWhiteboardDoc(incoming())
-          && incoming().updatedAt == request.time
-          && (exists(/databases/$(database)/documents/meetings/$(meetingId))
-            || existsAfter(/databases/$(database)/documents/meetings/$(meetingId)))
-          && (
-            isAuthorizedWorkspaceHost(
-              getMeetingData(meetingId).workspaceCode,
-              incoming().pinAuthProof
-            )
-            || getMeetingData(meetingId).allowWhiteboardDraw
-          );
-        allow delete: if false;
-      }
-
-      match /signals/{signalId} {
-        allow read: if isValidMeetingId(meetingId);
-        allow create: if isValidMeetingId(meetingId)
-          && isValidMeetingId(signalId)
-          && isValidSignalDoc(incoming())
-          && incoming().createdAt == request.time
-          && exists(/databases/$(database)/documents/meetings/$(meetingId));
-        allow delete: if isValidMeetingId(meetingId) && isValidMeetingId(signalId);
-        allow update: if false;
-      }
     }
   }
 }

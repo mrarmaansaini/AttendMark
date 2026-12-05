@@ -8,7 +8,6 @@ export type SyncStatus = 'synced' | 'syncing' | 'offline' | 'error';
 
 export type TeacherTab =
   | 'dashboard'
-  | 'live'
   | 'attendance'
   | 'marks'
   | 'students'
@@ -17,7 +16,6 @@ export type TeacherTab =
 
 export type StudentTab =
   | 'dashboard'
-  | 'live'
   | 'attendance'
   | 'marks'
   | 'notices'
@@ -104,17 +102,6 @@ export interface StudentPassExamMark {
   totalStudents: number;
 }
 
-export interface ActiveMeetingSummary {
-  meetingId: string;
-  classId: string;
-  className: string;
-  title: string;
-  startedAt: number;
-  waitingRoomEnabled: boolean;
-  lectureMode: boolean;
-  status: 'live';
-}
-
 export interface StudentPassPayload {
   type: 'attendmark_student_pass_v2';
   workspaceCode?: string;
@@ -143,7 +130,6 @@ export interface StudentPassPayload {
   totalStudents: number;
   studentAttendance: Record<string, AttendanceStatus>;
   notices: Notice[];
-  activeMeeting?: ActiveMeetingSummary | null;
 }
 
 export interface SyncPayload {
@@ -211,8 +197,6 @@ export interface StudentPortalContext {
   overallRank: number;
   totalStudents: number;
   examRanksByExamId: Record<string, number>;
-  workspaceCode?: string;
-  activeMeeting?: ActiveMeetingSummary | null;
 }
 
 export interface SendQueueItem {
@@ -257,88 +241,3 @@ export interface ReportCardData {
   overallGrade: string;
   overallPassed: boolean;
 }
-
-export type MeetingStatus = 'live' | 'ended';
-export type LobbyStatus = 'waiting' | 'admitted' | 'denied' | 'kicked';
-
-export interface LiveMeetingDoc {
-  meetingId: string;
-  workspaceCode: string;
-  classId: string;
-  className: string;
-  title: string;
-  hostName: string;
-  hostIdentity: string;
-  status: MeetingStatus;
-  startedAt: number;
-  endedAt: number;
-  minAttendancePct: number;
-  waitingRoomEnabled: boolean;
-  lectureMode: boolean;
-  locked: boolean;
-  allowWhiteboardDraw: boolean;
-  muteAllCounter: number;
-  kickedCodes: string[];
-  activeStageMode: 'grid' | 'whiteboard';
-}
-
-export interface MeetingParticipant {
-  participantId: string;
-  name: string;
-  rollNo: string;
-  role: 'teacher' | 'student';
-  lobbyStatus: LobbyStatus;
-  micMuted: boolean;
-  camOff: boolean;
-  handRaisedAt: number;
-  joinedAt: number;
-  lastHeartbeatAt: number;
-  accumulatedSeconds: number;
-}
-
-export interface MeetingChatMessage {
-  id: string;
-  senderId: string;
-  senderName: string;
-  senderRole: 'teacher' | 'student';
-  text: string;
-  createdAtMs: number;
-}
-
-export interface MeetingPoll {
-  id: string;
-  question: string;
-  options: string[];
-  votedBy: Record<string, number>;
-  isOpen: boolean;
-  createdAtMs: number;
-}
-
-export interface MeetingQuestion {
-  id: string;
-  authorId: string;
-  authorName: string;
-  text: string;
-  answered: boolean;
-  pinned: boolean;
-  createdAtMs: number;
-}
-
-export interface WhiteboardStroke {
-  id: string;
-  tool: 'pen' | 'eraser' | 'line' | 'rect' | 'circle';
-  color: string;
-  strokeWidth: number;
-  points: number[];
-  authorId: string;
-}
-
-export interface MeetingAttendanceSummaryRow {
-  student: Student;
-  accumulatedSeconds: number;
-  totalMeetingSeconds: number;
-  percentage: number;
-  suggestedStatus: AttendanceStatus;
-  selectedStatus: AttendanceStatus;
-}
-
