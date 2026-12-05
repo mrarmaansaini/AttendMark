@@ -109,7 +109,7 @@ function buildWorkspaceDocumentData(
   const boundedMarks = cleanDb.marks.slice(0, 2000);
   const boundedNotices = cleanDb.notices.slice(0, 200);
 
-  const base: Record<string, unknown> = {
+  return {
     workspaceCode,
     teacherEmail: truncate(normalizeTeacherEmail(cleanDb.profile.email), 160),
     emailHash,
@@ -125,14 +125,9 @@ function buildWorkspaceDocumentData(
     marks: boundedMarks,
     attendance: cleanDb.attendance || {},
     notices: boundedNotices,
-    updatedAt: serverTimestamp()
+    updatedAt: serverTimestamp(),
+    ...(isCreate ? { createdAt: serverTimestamp() } : {})
   };
-
-  if (isCreate) {
-    base.createdAt = serverTimestamp();
-  }
-
-  return base;
 }
 
 function buildTeacherIndexData(
@@ -143,7 +138,7 @@ function buildTeacherIndexData(
   pinAuthProof: string,
   isCreate: boolean
 ) {
-  const base: Record<string, unknown> = {
+  return {
     emailHash,
     workspaceCode,
     pinHash,
@@ -151,12 +146,9 @@ function buildTeacherIndexData(
     hasPin: pinHash.length > 0,
     teacherName: truncate(db.profile.fullName || 'Teacher', 120) || 'Teacher',
     schoolName: truncate(db.profile.schoolName || '', 160),
-    updatedAt: serverTimestamp()
+    updatedAt: serverTimestamp(),
+    ...(isCreate ? { createdAt: serverTimestamp() } : {})
   };
-  if (isCreate) {
-    base.createdAt = serverTimestamp();
-  }
-  return base;
 }
 
 function buildCloudStudentPassData(
