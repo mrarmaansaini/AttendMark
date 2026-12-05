@@ -20,12 +20,20 @@ import {
 import { auth, firestore, handleFirestoreError, OperationType } from '../firebase';
 import {
   AttendMarkDb,
+  DeviceAccountType,
+  DeviceSessionDoc,
+  Student,
+  StudentAuthDoc,
+  StudentAuthMethod,
   StudentPassPayload,
   SyncStatus,
   TeacherProfile
 } from '../types/attendmark';
 import {
   generateWorkspaceCode,
+  hashStudentPin,
+  hashStudentRoll,
+  hashStudentSetupCode,
   hashTeacherEmail,
   hashTeacherPin,
   isValidTeacherEmail,
@@ -33,9 +41,34 @@ import {
   normalizeWorkspaceCode
 } from './attendmarkHelpers';
 import { buildStudentPassPayload, ensureDbIntegrity, saveStoredStudentPass } from './storage';
+import {
+  buildDeviceSessionKey,
+  claimLocalDeviceLockFallback,
+  clearLocalStudentAuthRecord,
+  formatRemainingCooldown,
+  getFriendlyDeviceLabel,
+  getLocalStudentAuthRecord,
+  getOrCreateDeviceId,
+  releaseLocalDeviceLockFallback,
+  saveLocalStudentAuthRecord,
+  subscribeLocalDeviceLockFallback
+} from './studentSecurity';
 
 const STUDENT_CODE_REGEX = /^AM-[A-Z0-9]{4,16}$/;
 const WORKSPACE_CODE_REGEX = /^[A-Z0-9_-]{6,32}$/;
+const STUDENT_LOCKOUT_MS = 5 * 60 * 1000;
+const syncedStudentAuthCache = new Map<string, string>();
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    code.endsWith('/permission-denied') ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission_denied')
+  );
+}
 
 export function formatCloudErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err || 'Cloud sync error.');
@@ -185,13 +218,22 @@ async function syncStudentPassesToCloud(
     .filter((s) => STUDENT_CODE_REGEX.test((s.uniqueCode || '').trim().toUpperCase()))
     .slice(0, 500);
 
-  const ops: Array<{ code: string; data: Record<string, unknown> }> = validStudents.map((stu) => {
-    const pass = buildStudentPassPayload(db, stu);
-    return {
-      code: pass.student.uniqueCode.trim().toUpperCase(),
-      data: buildCloudStudentPassData(db, workspaceCode, pinAuthProof, pass, false)
-    };
-  });
+  const ops: Array<{ code: string; data: Record<string, unknown> }> = await Promise.all(
+    validStudents.map(async (stu) => {
+      const pass = buildStudentPassPayload(db, stu);
+      const code = pass.student.uniqueCode.trim().toUpperCase();
+      const [rollNoHash, setupCodeHash] = await Promise.all([
+        hashStudentRoll(code, stu.rollNo),
+        hashStudentSetupCode(code, stu.setupCode || '')
+      ]);
+      pass.student.rollNoHash = rollNoHash;
+      pass.student.setupCodeHash = setupCodeHash;
+      return {
+        code,
+        data: buildCloudStudentPassData(db, workspaceCode, pinAuthProof, pass, false)
+      };
+    })
+  );
 
   const activeSet = new Set(ops.map((o) => o.code));
   revokedCodes
@@ -249,6 +291,65 @@ async function syncStudentPassesToCloud(
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'studentPasses');
     }
+  }
+
+  // Ensure studentAuth documents stay initialized/updated for roll numbers without overwriting activated credentials
+  const authCandidates = validStudents.filter((stu) => {
+    const code = (stu.uniqueCode || '').trim().toUpperCase();
+    const cacheKey = `${stu.rollNo}|${stu.setupCode || ''}|${pinAuthProof}`;
+    return syncedStudentAuthCache.get(code) !== cacheKey;
+  });
+
+  for (let i = 0; i < authCandidates.length; i += 10) {
+    const chunk = authCandidates.slice(i, i + 10);
+    await Promise.all(
+      chunk.map(async (stu) => {
+        const code = stu.uniqueCode.trim().toUpperCase();
+        const rollNoHash = await hashStudentRoll(code, stu.rollNo);
+        const setupCodeHash = await hashStudentSetupCode(code, stu.setupCode || '');
+        const authRef = doc(firestore, 'studentAuth', code);
+        try {
+          const snap = await getDoc(authRef);
+          if (!snap.exists()) {
+            await setDoc(authRef, {
+              uniqueCode: code,
+              workspaceCode,
+              pinAuthProof,
+              rollNoHash,
+              setupCodeHash,
+              activated: false,
+              authMethod: 'none',
+              pinHash: '',
+              webAuthnCredentialId: '',
+              webAuthnPublicKey: '',
+              deviceKeyPublicKey: '',
+              failedAttempts: 0,
+              lockUntil: 0,
+              lastMethodLabel: 'Unclaimed',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            });
+          } else {
+            const existing = snap.data();
+            const updates: Record<string, unknown> = {};
+            if (existing.rollNoHash !== rollNoHash) {
+              updates.rollNoHash = rollNoHash;
+            }
+            if (!existing.activated && existing.setupCodeHash !== setupCodeHash && setupCodeHash) {
+              updates.setupCodeHash = setupCodeHash;
+            }
+            if (Object.keys(updates).length > 0) {
+              updates.pinAuthProof = pinAuthProof;
+              updates.updatedAt = serverTimestamp();
+              await updateDoc(authRef, updates);
+            }
+          }
+          syncedStudentAuthCache.set(code, `${stu.rollNo}|${stu.setupCode || ''}|${pinAuthProof}`);
+        } catch {
+          // Non-fatal if rule deploy pending or offline
+        }
+      })
+    );
   }
 }
 
@@ -435,6 +536,12 @@ export async function registerCloudWorkspace(db: AttendMarkDb): Promise<{
   }
 
   await syncStudentPassesToCloud(nextDb, workspaceCode, pinHash);
+  await claimDeviceSession({
+    accountType: 'teacher',
+    identifier: emailHash,
+    workspaceCode,
+    pinAuthProof: pinHash
+  });
 
   return { workspaceCode, db: nextDb };
 }
@@ -554,10 +661,28 @@ export async function connectCloudWorkspace(params: {
     await createUserWithEmailAndPassword(auth, cleanEmail, candidatePin).catch(() => {});
   }
 
+  const wsCheckEmailHash = emailHash;
+  try {
+    await claimDeviceSession({
+      accountType: 'teacher',
+      identifier: wsCheckEmailHash,
+      workspaceCode: resolvedCode,
+      pinAuthProof: candidatePinHash
+    });
+  } catch (err) {
+    await signOutFirebaseAuth();
+    throw err;
+  }
+
   const remoteProfile = (wsData.profile || {}) as Partial<TeacherProfile>;
   const authEmailVerified =
     Boolean(auth.currentUser?.emailVerified) &&
     auth.currentUser?.email?.toLowerCase() === cleanEmail;
+
+  const rawStudents = Array.isArray(wsData.students) ? wsData.students : [];
+  const hadMissingSetupCode = rawStudents.some(
+    (s) => s && typeof s === 'object' && !String((s as { setupCode?: unknown }).setupCode || '').trim()
+  );
 
   const hydrated = ensureDbIntegrity({
     profile: {
@@ -586,13 +711,17 @@ export async function connectCloudWorkspace(params: {
     },
     activeClassId: typeof wsData.activeClassId === 'string' ? wsData.activeClassId : '',
     classes: Array.isArray(wsData.classes) ? wsData.classes : [],
-    students: Array.isArray(wsData.students) ? wsData.students : [],
+    students: rawStudents,
     exams: Array.isArray(wsData.exams) ? wsData.exams : [],
     marks: Array.isArray(wsData.marks) ? wsData.marks : [],
     attendance:
       wsData.attendance && typeof wsData.attendance === 'object' ? wsData.attendance : {},
     notices: Array.isArray(wsData.notices) ? wsData.notices : []
   }).db;
+
+  if (hadMissingSetupCode && hydrated.students.length > 0) {
+    void pushWorkspaceToCloud(hydrated).catch(() => {});
+  }
 
   return hydrated;
 }
@@ -1022,3 +1151,643 @@ export function subscribeStudentPass(
     }
   );
 }
+
+/* ---------------- Single-Device Session Lock APIs ---------------- */
+
+export async function claimDeviceSession(params: {
+  accountType: DeviceAccountType;
+  identifier: string;
+  workspaceCode?: string;
+  pinAuthProof?: string;
+}): Promise<void> {
+  const sessionKey = buildDeviceSessionKey(params.accountType, params.identifier);
+  claimLocalDeviceLockFallback(sessionKey);
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return;
+  }
+  const myDeviceId = getOrCreateDeviceId();
+  const deviceLabel = getFriendlyDeviceLabel();
+  const ref = doc(firestore, 'deviceSessions', sessionKey);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const existing = snap.data() as Partial<DeviceSessionDoc>;
+      if (existing.active === true && existing.deviceId && existing.deviceId !== myDeviceId) {
+        const activeLabel = existing.deviceLabel || 'another browser/device';
+        if (params.accountType === 'teacher') {
+          throw new Error(
+            `This Teacher ID is already logged in on another device (${activeLabel}). Please log out from that device first.`
+          );
+        }
+        throw new Error(
+          `This Student ID is already logged in on another device (${activeLabel}). Please log out from that device first, or ask your teacher to release the device lock.`
+        );
+      }
+      await updateDoc(ref, {
+        deviceId: myDeviceId,
+        deviceLabel,
+        active: true,
+        lastSeenAt: Date.now(),
+        workspaceCode: params.workspaceCode || '',
+        pinAuthProof: params.pinAuthProof || '',
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        sessionKey,
+        accountType: params.accountType,
+        workspaceCode: params.workspaceCode || '',
+        pinAuthProof: params.pinAuthProof || '',
+        deviceId: myDeviceId,
+        deviceLabel,
+        active: true,
+        lastSeenAt: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('already logged in on another device')) {
+      throw err;
+    }
+    const errCode = (err as { code?: string })?.code || '';
+    if (errCode === 'unavailable' || isPermissionDeniedError(err)) return;
+    handleFirestoreError(err, OperationType.WRITE, `deviceSessions/${sessionKey}`);
+  }
+}
+
+export async function releaseDeviceSession(params: {
+  accountType: DeviceAccountType;
+  identifier: string;
+  workspaceCode?: string;
+  pinAuthProof?: string;
+  forceTeacherOverride?: boolean;
+}): Promise<void> {
+  const sessionKey = buildDeviceSessionKey(params.accountType, params.identifier);
+  releaseLocalDeviceLockFallback(sessionKey);
+
+  const myDeviceId = getOrCreateDeviceId();
+  const ref = doc(firestore, 'deviceSessions', sessionKey);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    const data = snap.data() as Partial<DeviceSessionDoc>;
+    if (!data.active) return;
+    if (!params.forceTeacherOverride && data.deviceId !== myDeviceId) return;
+
+    await updateDoc(ref, {
+      active: false,
+      lastSeenAt: Date.now(),
+      workspaceCode: params.workspaceCode || '',
+      pinAuthProof: params.pinAuthProof || '',
+      updatedAt: serverTimestamp()
+    });
+  } catch {
+    // Non-fatal during logout/cleanup or pending rules deploy
+  }
+}
+
+export function subscribeDeviceSession(params: {
+  accountType: DeviceAccountType;
+  identifier: string;
+  onInvalidated: (reason: string) => void;
+}): Unsubscribe {
+  const sessionKey = buildDeviceSessionKey(params.accountType, params.identifier);
+  const myDeviceId = getOrCreateDeviceId();
+  const ref = doc(firestore, 'deviceSessions', sessionKey);
+
+  const unsubLocal = subscribeLocalDeviceLockFallback(sessionKey, params.onInvalidated);
+  const unsubCloud = onSnapshot(
+    ref,
+    (snap) => {
+      if (snap.metadata.hasPendingWrites || !snap.exists()) return;
+      const data = snap.data() as Partial<DeviceSessionDoc>;
+      if (data.active === false) {
+        params.onInvalidated('Your session was signed out or unlocked from another action.');
+      } else if (data.active === true && data.deviceId && data.deviceId !== myDeviceId) {
+        params.onInvalidated(
+          `This ID is now active on another device (${data.deviceLabel || 'another browser'}).`
+        );
+      }
+    },
+    () => {
+      // Ignore transient listener or pending-rules permission errors
+    }
+  );
+
+  return () => {
+    unsubLocal();
+    unsubCloud();
+  };
+}
+
+/* ---------------- Anti-Impersonation Student Auth APIs ---------------- */
+
+function parseStudentAuthDoc(raw: Record<string, unknown>, uniqueCode: string): StudentAuthDoc {
+  return {
+    uniqueCode,
+    workspaceCode: String(raw.workspaceCode || ''),
+    rollNoHash: String(raw.rollNoHash || ''),
+    setupCodeHash: String(raw.setupCodeHash || ''),
+    activated: raw.activated === true,
+    authMethod: (raw.authMethod as StudentAuthMethod) || 'none',
+    pinHash: String(raw.pinHash || ''),
+    webAuthnCredentialId: String(raw.webAuthnCredentialId || ''),
+    webAuthnPublicKey: String(raw.webAuthnPublicKey || ''),
+    deviceKeyPublicKey: String(raw.deviceKeyPublicKey || ''),
+    failedAttempts: Number(raw.failedAttempts) || 0,
+    lockUntil: Number(raw.lockUntil) || 0,
+    lastMethodLabel: String(raw.lastMethodLabel || 'Unclaimed')
+  };
+}
+
+export async function lookupStudentLoginState(uniqueCode: string): Promise<
+  | { status: 'not_found' }
+  | { status: 'revoked' }
+  | {
+      status: 'ready';
+      pass: StudentPassPayload;
+      authDoc: StudentAuthDoc;
+      activeDeviceLabel: string | null;
+      lockedByOtherDevice: boolean;
+    }
+> {
+  const cleanCode = uniqueCode.trim().toUpperCase();
+  if (!STUDENT_CODE_REGEX.test(cleanCode)) {
+    return { status: 'not_found' };
+  }
+
+  const passRes = await fetchStudentPassFromCloud(cleanCode);
+  if (passRes.status === 'revoked') {
+    return { status: 'revoked' };
+  }
+  if (passRes.status === 'not_found') {
+    return { status: 'not_found' };
+  }
+
+  const passRollHash =
+    passRes.pass.student.rollNoHash || (await hashStudentRoll(cleanCode, passRes.pass.student.rollNo));
+  const passSetupHash = passRes.pass.student.setupCodeHash || '';
+
+  let authDoc: StudentAuthDoc | null = null;
+  let cloudAuthAvailable = false;
+  try {
+    const authSnap = await getDoc(doc(firestore, 'studentAuth', cleanCode));
+    cloudAuthAvailable = true;
+    if (authSnap.exists()) {
+      authDoc = parseStudentAuthDoc(authSnap.data(), cleanCode);
+    }
+  } catch {
+    cloudAuthAvailable = false;
+    authDoc = null;
+  }
+
+  // Fallback to local verified auth record + pass hashes when studentAuth doc/rules are pending
+  if (!authDoc || !cloudAuthAvailable) {
+    const localAuth = getLocalStudentAuthRecord(cleanCode);
+    const invalidatedByTeacherReset = Boolean(
+      localAuth &&
+        passSetupHash &&
+        localAuth.claimedSetupCodeHash &&
+        passSetupHash !== localAuth.claimedSetupCodeHash
+    );
+    if (invalidatedByTeacherReset) {
+      clearLocalStudentAuthRecord(cleanCode);
+    } else if (localAuth && localAuth.activated) {
+      authDoc = localAuth;
+    }
+
+    if (!authDoc) {
+      authDoc = {
+        uniqueCode: cleanCode,
+        workspaceCode: passRes.pass.workspaceCode || '',
+        rollNoHash: passRollHash,
+        setupCodeHash: passSetupHash,
+        activated: false,
+        authMethod: 'none',
+        pinHash: '',
+        webAuthnCredentialId: '',
+        webAuthnPublicKey: '',
+        deviceKeyPublicKey: '',
+        failedAttempts: localAuth?.failedAttempts || 0,
+        lockUntil: localAuth?.lockUntil || 0,
+        lastMethodLabel: 'Unclaimed'
+      };
+    }
+  } else if (authDoc.activated && authDoc.rollNoHash) {
+    // Keep local backup synced with cloud state
+    saveLocalStudentAuthRecord({
+      ...authDoc,
+      claimedSetupCodeHash: passSetupHash || undefined
+    });
+  } else if (!authDoc.activated) {
+    clearLocalStudentAuthRecord(cleanCode);
+  }
+
+  let activeDeviceLabel: string | null = null;
+  let lockedByOtherDevice = false;
+  try {
+    const sessKey = buildDeviceSessionKey('student', cleanCode);
+    const sessSnap = await getDoc(doc(firestore, 'deviceSessions', sessKey));
+    if (sessSnap.exists()) {
+      const sData = sessSnap.data() as Partial<DeviceSessionDoc>;
+      if (sData.active === true && sData.deviceId && sData.deviceId !== getOrCreateDeviceId()) {
+        lockedByOtherDevice = true;
+        activeDeviceLabel = sData.deviceLabel || 'Another device';
+      }
+    }
+  } catch {
+    // Ignore pending rules or offline read
+  }
+
+  return {
+    status: 'ready',
+    pass: passRes.pass,
+    authDoc,
+    activeDeviceLabel,
+    lockedByOtherDevice
+  };
+}
+
+export async function recordStudentAuthFailure(
+  uniqueCode: string,
+  currentDoc: StudentAuthDoc | null
+): Promise<{ failedAttempts: number; lockUntil: number }> {
+  const cleanCode = uniqueCode.trim().toUpperCase();
+  if (!currentDoc) {
+    return { failedAttempts: 1, lockUntil: 0 };
+  }
+  const nextAttempts = Math.min(20, (currentDoc.failedAttempts || 0) + 1);
+  const nextLockUntil =
+    nextAttempts >= 5 ? Date.now() + STUDENT_LOCKOUT_MS : currentDoc.lockUntil || 0;
+
+  const localExisting = getLocalStudentAuthRecord(cleanCode);
+  saveLocalStudentAuthRecord({
+    ...(localExisting || currentDoc),
+    failedAttempts: nextAttempts,
+    lockUntil: nextLockUntil
+  });
+
+  try {
+    await updateDoc(doc(firestore, 'studentAuth', cleanCode), {
+      failedAttempts: nextAttempts,
+      lockUntil: nextLockUntil,
+      updatedAt: serverTimestamp()
+    });
+  } catch {
+    // Ignore if offline or pending rules deploy
+  }
+  return { failedAttempts: nextAttempts, lockUntil: nextLockUntil };
+}
+
+export async function clearStudentAuthFailures(
+  uniqueCode: string,
+  currentDoc: StudentAuthDoc | null
+): Promise<void> {
+  if (!currentDoc || (currentDoc.failedAttempts === 0 && currentDoc.lockUntil === 0)) return;
+  const cleanCode = uniqueCode.trim().toUpperCase();
+
+  const localExisting = getLocalStudentAuthRecord(cleanCode);
+  if (localExisting) {
+    saveLocalStudentAuthRecord({ ...localExisting, failedAttempts: 0, lockUntil: 0 });
+  }
+
+  try {
+    await updateDoc(doc(firestore, 'studentAuth', cleanCode), {
+      failedAttempts: 0,
+      lockUntil: 0,
+      updatedAt: serverTimestamp()
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function verifyAndActivateStudent(params: {
+  uniqueCode: string;
+  rollNo: string;
+  setupCode: string;
+  authMethod: StudentAuthMethod;
+  pin?: string;
+  webAuthnCredentialId?: string;
+  webAuthnPublicKey?: string;
+  deviceKeyPublicKey?: string;
+  lastMethodLabel: string;
+}): Promise<StudentAuthDoc> {
+  const cleanCode = params.uniqueCode.trim().toUpperCase();
+  const authRef = doc(firestore, 'studentAuth', cleanCode);
+
+  let cloudDoc: StudentAuthDoc | null = null;
+  let cloudReadable = false;
+  try {
+    const authSnap = await getDoc(authRef);
+    cloudReadable = true;
+    if (authSnap.exists()) {
+      cloudDoc = parseStudentAuthDoc(authSnap.data(), cleanCode);
+    }
+  } catch (err) {
+    if (!isPermissionDeniedError(err) && (err as { code?: string })?.code !== 'unavailable') {
+      throw err;
+    }
+  }
+
+  // Always obtain latest pass hashes as authoritative fallback when studentAuth is unavailable/not yet created
+  const passRes = await fetchStudentPassFromCloud(cleanCode);
+  if (passRes.status === 'revoked') {
+    throw new Error('This Unique Student ID has been deactivated by your teacher.');
+  }
+  if (passRes.status !== 'found' && !cloudDoc) {
+    throw new Error('Student record not found in cloud.');
+  }
+
+  const localAuth = getLocalStudentAuthRecord(cleanCode);
+  const passRollHash =
+    passRes.status === 'found'
+      ? passRes.pass.student.rollNoHash ||
+        (await hashStudentRoll(cleanCode, passRes.pass.student.rollNo))
+      : '';
+  const passSetupHash =
+    passRes.status === 'found' ? passRes.pass.student.setupCodeHash || '' : '';
+
+  const effectiveDoc: StudentAuthDoc = cloudDoc || {
+    uniqueCode: cleanCode,
+    workspaceCode: passRes.status === 'found' ? passRes.pass.workspaceCode || '' : '',
+    rollNoHash: passRollHash,
+    setupCodeHash: passSetupHash,
+    activated: false,
+    authMethod: 'none',
+    pinHash: '',
+    webAuthnCredentialId: '',
+    webAuthnPublicKey: '',
+    deviceKeyPublicKey: '',
+    failedAttempts: localAuth?.failedAttempts || 0,
+    lockUntil: localAuth?.lockUntil || 0,
+    lastMethodLabel: 'Unclaimed'
+  };
+
+  if (effectiveDoc.lockUntil > Date.now()) {
+    throw new Error(
+      `Too many wrong attempts. Try again in ${formatRemainingCooldown(effectiveDoc.lockUntil)} or ask your teacher to reset.`
+    );
+  }
+  if (effectiveDoc.activated) {
+    throw new Error('This Student ID is already activated. Please use your sign-in method.');
+  }
+
+  const expectedRollHash = effectiveDoc.rollNoHash || passRollHash;
+  const expectedSetupHash = effectiveDoc.setupCodeHash || passSetupHash;
+
+  const rollHash = await hashStudentRoll(cleanCode, params.rollNo);
+  const setupHash = await hashStudentSetupCode(cleanCode, params.setupCode);
+
+  const rollMatches = Boolean(expectedRollHash && rollHash === expectedRollHash);
+  const setupMatches =
+    !expectedSetupHash || Boolean(setupHash && setupHash === expectedSetupHash);
+
+  if (!rollMatches || !setupMatches) {
+    const failState = await recordStudentAuthFailure(cleanCode, effectiveDoc);
+    if (failState.lockUntil > Date.now()) {
+      throw new Error(
+        `5 incorrect verification attempts. Account locked for 5:00 — ask your teacher to reset.`
+      );
+    }
+    const remaining = Math.max(0, 5 - failState.failedAttempts);
+    throw new Error(
+      `Roll Number or One-Time Setup Code does not match (${remaining} attempt${remaining === 1 ? '' : 's'} remaining).`
+    );
+  }
+
+  const pinHash = params.pin ? await hashStudentPin(cleanCode, params.pin) : '';
+
+  const nextDoc: StudentAuthDoc = {
+    ...effectiveDoc,
+    rollNoHash: expectedRollHash,
+    setupCodeHash: '',
+    activated: true,
+    authMethod: params.authMethod,
+    pinHash,
+    webAuthnCredentialId: params.webAuthnCredentialId || '',
+    webAuthnPublicKey: params.webAuthnPublicKey || '',
+    deviceKeyPublicKey: params.deviceKeyPublicKey || '',
+    failedAttempts: 0,
+    lockUntil: 0,
+    lastMethodLabel: params.lastMethodLabel.slice(0, 64)
+  };
+
+  if (cloudReadable && cloudDoc) {
+    try {
+      await updateDoc(authRef, {
+        setupCodeHash: '',
+        activated: true,
+        authMethod: nextDoc.authMethod,
+        pinHash: nextDoc.pinHash,
+        webAuthnCredentialId: nextDoc.webAuthnCredentialId,
+        webAuthnPublicKey: nextDoc.webAuthnPublicKey,
+        deviceKeyPublicKey: nextDoc.deviceKeyPublicKey,
+        failedAttempts: 0,
+        lockUntil: 0,
+        lastMethodLabel: nextDoc.lastMethodLabel,
+        updatedAt: serverTimestamp()
+      });
+    } catch (err) {
+      if (!isPermissionDeniedError(err) && (err as { code?: string })?.code !== 'unavailable') {
+        handleFirestoreError(err, OperationType.UPDATE, `studentAuth/${cleanCode}`);
+      }
+    }
+  }
+
+  saveLocalStudentAuthRecord({
+    ...nextDoc,
+    claimedSetupCodeHash: expectedSetupHash || undefined
+  });
+
+  return nextDoc;
+}
+
+export async function verifyStudentPasswordInCloud(
+  uniqueCode: string,
+  pinInput: string,
+  authDoc: StudentAuthDoc
+): Promise<boolean> {
+  const cleanCode = uniqueCode.trim().toUpperCase();
+  if (authDoc.lockUntil > Date.now()) {
+    throw new Error(
+      `Too many wrong attempts. Try again in ${formatRemainingCooldown(authDoc.lockUntil)} or ask your teacher to reset.`
+    );
+  }
+  const candidateHash = await hashStudentPin(cleanCode, pinInput);
+  if (!authDoc.pinHash || candidateHash !== authDoc.pinHash) {
+    const fail = await recordStudentAuthFailure(cleanCode, authDoc);
+    if (fail.lockUntil > Date.now()) {
+      throw new Error('5 failed attempts. Account locked for 5 minutes — ask your teacher to reset.');
+    }
+    const rem = Math.max(0, 5 - fail.failedAttempts);
+    throw new Error(`Incorrect Password / PIN (${rem} attempt${rem === 1 ? '' : 's'} left).`);
+  }
+  await clearStudentAuthFailures(cleanCode, authDoc);
+  return true;
+}
+
+export async function resetStudentAuthByTeacher(
+  db: AttendMarkDb,
+  student: Student,
+  newSetupCode: string
+): Promise<void> {
+  const email = normalizeTeacherEmail(db.profile.email);
+  const workspaceCode = normalizeWorkspaceCode(db.profile.workspaceCode);
+  if (!isValidTeacherEmail(email) || !WORKSPACE_CODE_REGEX.test(workspaceCode)) return;
+
+  const pinAuthProof = await hashTeacherPin(email, db.profile.teacherPin);
+  const code = student.uniqueCode.trim().toUpperCase();
+  clearLocalStudentAuthRecord(code);
+
+  const [rollNoHash, setupCodeHash] = await Promise.all([
+    hashStudentRoll(code, student.rollNo),
+    hashStudentSetupCode(code, newSetupCode)
+  ]);
+
+  // Immediately update studentPasses with refreshed rollNoHash & setupCodeHash (always permitted)
+  const pass = buildStudentPassPayload(db, { ...student, setupCode: newSetupCode });
+  pass.student.rollNoHash = rollNoHash;
+  pass.student.setupCodeHash = setupCodeHash;
+  const passCloudData = buildCloudStudentPassData(db, workspaceCode, pinAuthProof, pass, false);
+  await setDoc(doc(firestore, 'studentPasses', code), passCloudData, { merge: true }).catch(() => {});
+
+  // Also update/reset studentAuth when rules are active
+  const authRef = doc(firestore, 'studentAuth', code);
+  try {
+    const snap = await getDoc(authRef);
+    if (snap.exists()) {
+      await updateDoc(authRef, {
+        rollNoHash,
+        setupCodeHash,
+        activated: false,
+        authMethod: 'none',
+        pinHash: '',
+        webAuthnCredentialId: '',
+        webAuthnPublicKey: '',
+        deviceKeyPublicKey: '',
+        failedAttempts: 0,
+        lockUntil: 0,
+        lastMethodLabel: 'Unclaimed (Reset)',
+        pinAuthProof,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(authRef, {
+        uniqueCode: code,
+        workspaceCode,
+        pinAuthProof,
+        rollNoHash,
+        setupCodeHash,
+        activated: false,
+        authMethod: 'none',
+        pinHash: '',
+        webAuthnCredentialId: '',
+        webAuthnPublicKey: '',
+        deviceKeyPublicKey: '',
+        failedAttempts: 0,
+        lockUntil: 0,
+        lastMethodLabel: 'Unclaimed (Reset)',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+  } catch (err) {
+    if (!isPermissionDeniedError(err) && (err as { code?: string })?.code !== 'unavailable') {
+      handleFirestoreError(err, OperationType.WRITE, `studentAuth/${code}`);
+    }
+  }
+
+  syncedStudentAuthCache.set(code, `${student.rollNo}|${newSetupCode}|${pinAuthProof}`);
+
+  await releaseDeviceSession({
+    accountType: 'student',
+    identifier: code,
+    workspaceCode,
+    pinAuthProof,
+    forceTeacherOverride: true
+  });
+}
+
+export async function releaseStudentDeviceLockByTeacher(
+  db: AttendMarkDb,
+  uniqueCode: string
+): Promise<void> {
+  const email = normalizeTeacherEmail(db.profile.email);
+  const workspaceCode = normalizeWorkspaceCode(db.profile.workspaceCode);
+  if (!isValidTeacherEmail(email) || !WORKSPACE_CODE_REGEX.test(workspaceCode)) return;
+  const pinAuthProof = await hashTeacherPin(email, db.profile.teacherPin);
+  await releaseDeviceSession({
+    accountType: 'student',
+    identifier: uniqueCode.trim().toUpperCase(),
+    workspaceCode,
+    pinAuthProof,
+    forceTeacherOverride: true
+  });
+}
+
+export interface StudentSecuritySummary {
+  activated: boolean;
+  authMethod: StudentAuthMethod;
+  lastMethodLabel: string;
+  isCooldownLocked: boolean;
+  lockUntil: number;
+  activeDeviceLabel: string | null;
+}
+
+export async function fetchStudentSecurityMapForTeacher(
+  students: Student[]
+): Promise<{ summaries: Record<string, StudentSecuritySummary>; rulesPending: boolean }> {
+  const summaries: Record<string, StudentSecuritySummary> = {};
+  let rulesPending = false;
+  const valid = students
+    .filter((s) => STUDENT_CODE_REGEX.test((s.uniqueCode || '').trim().toUpperCase()))
+    .slice(0, 120);
+
+  for (let i = 0; i < valid.length; i += 15) {
+    const chunk = valid.slice(i, i + 15);
+    await Promise.all(
+      chunk.map(async (s) => {
+        const code = s.uniqueCode.trim().toUpperCase();
+        let a: StudentAuthDoc | null = null;
+        let sess: Partial<DeviceSessionDoc> | null = null;
+
+        try {
+          const authSnap = await getDoc(doc(firestore, 'studentAuth', code));
+          a = authSnap.exists() ? parseStudentAuthDoc(authSnap.data(), code) : null;
+        } catch (err) {
+          if (isPermissionDeniedError(err)) {
+            rulesPending = true;
+          }
+          a = getLocalStudentAuthRecord(code);
+        }
+
+        try {
+          const sessSnap = await getDoc(
+            doc(firestore, 'deviceSessions', buildDeviceSessionKey('student', code))
+          );
+          sess = sessSnap.exists() ? (sessSnap.data() as Partial<DeviceSessionDoc>) : null;
+        } catch (err) {
+          if (isPermissionDeniedError(err)) {
+            rulesPending = true;
+          }
+        }
+
+        summaries[code] = {
+          activated: Boolean(a?.activated),
+          authMethod: a?.authMethod || 'none',
+          lastMethodLabel: a?.lastMethodLabel || 'Unclaimed',
+          isCooldownLocked: Boolean(a && a.lockUntil > Date.now()),
+          lockUntil: a?.lockUntil || 0,
+          activeDeviceLabel: sess?.active ? sess.deviceLabel || 'Active device' : null
+        };
+      })
+    );
+  }
+  return { summaries, rulesPending };
+}
+
+

@@ -37,6 +37,7 @@ import {
 } from '../../types/attendmark';
 import {
   downloadTextFile,
+  generateStudentSetupCode,
   generateUniqueStudentCode,
   getGrade,
   getTodayIsoDate,
@@ -47,8 +48,12 @@ import {
 import { auth } from '../../firebase';
 import {
   connectCloudWorkspace,
+  fetchStudentSecurityMapForTeacher,
   formatCloudErrorMessage,
   pushWorkspaceToCloud,
+  releaseStudentDeviceLockByTeacher,
+  resetStudentAuthByTeacher,
+  StudentSecuritySummary,
   subscribeWorkspace
 } from '../../utils/cloudSync';
 import { endLiveMeeting } from '../../utils/liveMeetingSync';
@@ -123,6 +128,8 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
     typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'syncing'
   );
   const [syncStatusText, setSyncStatusText] = useState('');
+  const [securityMap, setSecurityMap] = useState<Record<string, StudentSecuritySummary>>({});
+  const [securityLoading, setSecurityLoading] = useState(false);
 
   // Track pending local mutation vs incoming remote snapshot to avoid echo loops
   const dirtyCounterRef = useRef(0);
@@ -603,6 +610,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
                 name: data.name,
                 rollNo: data.rollNo,
                 uniqueCode: immutableCode,
+                setupCode: s.setupCode || generateStudentSetupCode(),
                 guardianName: data.guardianName,
                 guardianPhoneE164: data.guardianPhoneE164,
                 whatsappConsent: data.whatsappConsent,
@@ -613,12 +621,14 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
       }));
       showToast(`Student "${data.name}" updated`, 'success');
     } else {
+      const newSetupCode = generateStudentSetupCode();
       const newStudent: Student = {
         id: 'stu_' + Date.now(),
         classId: activeClass.id,
         name: data.name,
         rollNo: data.rollNo,
         uniqueCode: data.uniqueCode,
+        setupCode: newSetupCode,
         guardianName: data.guardianName,
         guardianPhoneE164: data.guardianPhoneE164,
         whatsappConsent: data.whatsappConsent,
@@ -628,7 +638,10 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         ...prev,
         students: [...prev.students, newStudent]
       }));
-      showToast(`Student "${data.name}" added! Permanent ID: ${data.uniqueCode}`, 'success');
+      showToast(
+        `Student "${data.name}" added! ID: ${data.uniqueCode} · Setup Code: ${newSetupCode}`,
+        'success'
+      );
     }
   };
 
@@ -668,6 +681,7 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
         name: row.name,
         rollNo: row.rollNo,
         uniqueCode: code,
+        setupCode: generateStudentSetupCode(),
         guardianName: row.guardianName,
         guardianPhoneE164: row.guardianPhone,
         whatsappConsent: true,
@@ -678,7 +692,137 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
       ...prev,
       students: [...prev.students, ...added]
     }));
-    showToast(`Successfully imported ${added.length} students!`, 'success');
+    showToast(`Successfully imported ${added.length} students with unique Setup Codes!`, 'success');
+  };
+
+  const refreshSecurityMap = useCallback(
+    async (targetStudents: Student[], manualRefresh = false) => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (manualRefresh) {
+          showToast('You are offline. Showing locally cached student records.', 'warning');
+        }
+        return;
+      }
+      setSecurityLoading(true);
+      try {
+        if (manualRefresh && db.profile.workspaceCode) {
+          await pushWorkspaceToCloud(db).catch(() => {});
+        }
+        if (targetStudents.length === 0) {
+          setSecurityMap({});
+          if (manualRefresh) showToast('No students in this class to refresh.', 'info');
+          return;
+        }
+        const { summaries, rulesPending } = await fetchStudentSecurityMapForTeacher(targetStudents);
+        setSecurityMap(summaries);
+        if (manualRefresh) {
+          showToast(
+            rulesPending
+              ? 'Setup codes synced to cloud. Publish Firestore rules in Firebase Console for cross-device lock status.'
+              : 'Security status and setup codes refreshed from cloud.',
+            'success'
+          );
+        }
+      } catch (err) {
+        if (manualRefresh) {
+          showToast(formatCloudErrorMessage(err), 'error');
+        }
+      } finally {
+        setSecurityLoading(false);
+      }
+    },
+    [db, showToast]
+  );
+
+  useEffect(() => {
+    if (activeTab === 'students') {
+      void refreshSecurityMap(classStudents, false);
+    }
+  }, [activeTab, classStudents, refreshSecurityMap]);
+
+  const applyNewSetupCodeForStudent = async (student: Student, messagePrefix: string) => {
+    const cleanCode = (student.uniqueCode || '').trim().toUpperCase();
+    if (!cleanCode) return;
+    const newSetupCode = generateStudentSetupCode();
+    const updatedStudent: Student = { ...student, setupCode: newSetupCode };
+    const updatedDb: AttendMarkDb = {
+      ...db,
+      students: db.students.map((s) => (s.id === student.id ? updatedStudent : s))
+    };
+
+    mutateDb((prev) => ({
+      ...prev,
+      students: prev.students.map((s) =>
+        s.id === student.id ? { ...s, setupCode: newSetupCode } : s
+      )
+    }));
+
+    setSecurityMap((prev) => ({
+      ...prev,
+      [cleanCode]: {
+        activated: false,
+        authMethod: 'none',
+        lastMethodLabel: 'Unclaimed (Refreshed)',
+        isCooldownLocked: false,
+        lockUntil: 0,
+        activeDeviceLabel: null
+      }
+    }));
+
+    try {
+      await resetStudentAuthByTeacher(updatedDb, updatedStudent, newSetupCode);
+      if (updatedDb.profile.workspaceCode) {
+        await pushWorkspaceToCloud(updatedDb, { skipStudentPasses: true }).catch(() => {});
+      }
+      showToast(`${messagePrefix} ${student.name}: ${newSetupCode}`, 'success');
+    } catch (err) {
+      showToast(formatCloudErrorMessage(err), 'error');
+    }
+  };
+
+  const handleRegenerateSetupCode = (student: Student) => {
+    void applyNewSetupCodeForStudent(student, 'New Setup Code for');
+  };
+
+  const handleResetStudentSecurity = (student: Student) => {
+    const cleanCode = (student.uniqueCode || '').trim().toUpperCase();
+    if (!cleanCode) return;
+    setConfirmState({
+      title: `Reset ${student.name}'s Login?`,
+      message: `This will clear ${student.name}'s existing Passkey / Password, sign out any active device lock for ${cleanCode}, and issue a new One-Time Setup Code.`,
+      confirmLabel: 'Reset Login & Issue New Code',
+      onConfirm: () => {
+        setConfirmState(null);
+        void applyNewSetupCodeForStudent(student, 'Login reset. New Setup Code for');
+      }
+    });
+  };
+
+  const handleReleaseStudentDeviceLock = async (student: Student) => {
+    const cleanCode = (student.uniqueCode || '').trim().toUpperCase();
+    if (!cleanCode) return;
+    try {
+      await releaseStudentDeviceLockByTeacher(db, cleanCode);
+      setSecurityMap((prev) => ({
+        ...prev,
+        [cleanCode]: {
+          ...(prev[cleanCode] || {
+            activated: false,
+            authMethod: 'none',
+            lastMethodLabel: 'Unclaimed',
+            isCooldownLocked: false,
+            lockUntil: 0
+          }),
+          activeDeviceLabel: null
+        }
+      }));
+      showToast(
+        `Device lock released for ${student.name}. They can now sign in from another device.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(formatCloudErrorMessage(err), 'error');
+    }
   };
 
   const handleCreateNotice = (category: NoticeCategory, title: string, message: string) => {
@@ -1096,6 +1240,12 @@ export const TeacherShell: React.FC<TeacherShellProps> = ({
               db={db}
               activeClass={activeClass}
               students={classStudents}
+              securityMap={securityMap}
+              securityLoading={securityLoading}
+              onRefreshSecurity={() => void refreshSecurityMap(classStudents, true)}
+              onRegenerateSetupCode={handleRegenerateSetupCode}
+              onResetStudentSecurity={handleResetStudentSecurity}
+              onReleaseDeviceLock={(s) => void handleReleaseStudentDeviceLock(s)}
               onOpenAddStudent={() => {
                 setEditingStudent(null);
                 setShowStudentModal(true);

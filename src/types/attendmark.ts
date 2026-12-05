@@ -53,6 +53,7 @@ export interface Student {
   name: string;
   rollNo: string;
   uniqueCode: string;
+  setupCode?: string;
   guardianName: string;
   guardianPhoneE164: string;
   whatsappConsent: boolean;
@@ -137,6 +138,8 @@ export interface StudentPassPayload {
     name: string;
     rollNo: string;
     uniqueCode: string;
+    rollNoHash?: string;
+    setupCodeHash?: string;
     guardianName: string;
     guardianPhoneE164: string;
     notes: string;
@@ -263,7 +266,7 @@ export interface ReportCardData {
 }
 
 export type MeetingStatus = 'live' | 'ended';
-export type LobbyStatus = 'waiting' | 'admitted' | 'denied' | 'kicked';
+export type LobbyStatus = 'waiting' | 'admitted' | 'denied' | 'kicked' | 'left';
 
 export interface LiveMeetingDoc {
   meetingId: string;
@@ -297,6 +300,7 @@ export interface MeetingParticipant {
   handRaisedAt: number;
   joinedAt: number;
   lastHeartbeatAt: number;
+  leftAt?: number;
   accumulatedSeconds: number;
 }
 
@@ -346,4 +350,31 @@ export interface MeetingAttendanceSummaryRow {
   selectedStatus: AttendanceStatus;
 }
 
+export type StudentAuthMethod = 'none' | 'passkey' | 'device_key' | 'password' | 'hybrid';
 
+export interface StudentAuthDoc {
+  uniqueCode: string;
+  workspaceCode: string;
+  rollNoHash: string;
+  setupCodeHash: string;
+  activated: boolean;
+  authMethod: StudentAuthMethod;
+  pinHash: string;
+  webAuthnCredentialId: string;
+  webAuthnPublicKey: string;
+  deviceKeyPublicKey: string;
+  failedAttempts: number;
+  lockUntil: number;
+  lastMethodLabel: string;
+}
+
+export type DeviceAccountType = 'teacher' | 'student';
+
+export interface DeviceSessionDoc {
+  sessionKey: string;
+  accountType: DeviceAccountType;
+  deviceId: string;
+  deviceLabel: string;
+  active: boolean;
+  lastSeenAt: number;
+}

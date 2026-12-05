@@ -354,6 +354,37 @@ export const StudentFormModal: React.FC<StudentFormModalProps> = ({
             </div>
           </div>
 
+          {editingStudent?.setupCode && (
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                One-Time Setup Code (Share for first login or after reset)
+              </label>
+              <div className="flex space-x-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={editingStudent.setupCode}
+                  className="flex-1 px-3.5 py-2 border border-slate-200 rounded-xl font-mono font-bold uppercase bg-slate-100 text-slate-700 cursor-not-allowed focus:outline-none tabular-nums"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const code = editingStudent.setupCode || '';
+                    if (code && navigator.clipboard?.writeText) {
+                      navigator.clipboard
+                        .writeText(code)
+                        .then(() => showToast(`Copied Setup Code: ${code}`, 'success'))
+                        .catch(() => showToast(`Setup Code: ${code}`, 'info'));
+                    }
+                  }}
+                  className="px-3 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition whitespace-nowrap"
+                >
+                  Copy Code
+                </button>
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-semibold text-slate-600 mb-1">
               Guardian / Parent Name

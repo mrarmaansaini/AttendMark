@@ -28,6 +28,14 @@ service cloud.firestore {
       return code is string && code.size() >= 6 && code.size() <= 24 && code.matches('^AM-[A-Z0-9]+$');
     }
 
+    function isValidSessionKey(key) {
+      return key is string && key.size() >= 10 && key.size() <= 80 && key.matches('^(TCH_[a-f0-9]+|STU_AM-[A-Z0-9]+)$');
+    }
+
+    function isValidDeviceId(id) {
+      return id is string && id.size() >= 8 && id.size() <= 80 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
     function isValidOptionalPinHash(val) {
       return val is string && (val.size() == 0 || (val.size() == 64 && val.matches('^[a-f0-9]+$')));
     }
@@ -202,6 +210,95 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidStudentAuth(data) {
+      return data.keys().hasAll([
+          'uniqueCode',
+          'workspaceCode',
+          'rollNoHash',
+          'setupCodeHash',
+          'activated',
+          'authMethod',
+          'pinHash',
+          'webAuthnCredentialId',
+          'webAuthnPublicKey',
+          'deviceKeyPublicKey',
+          'failedAttempts',
+          'lockUntil',
+          'lastMethodLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uniqueCode',
+          'workspaceCode',
+          'pinAuthProof',
+          'rollNoHash',
+          'setupCodeHash',
+          'activated',
+          'authMethod',
+          'pinHash',
+          'webAuthnCredentialId',
+          'webAuthnPublicKey',
+          'deviceKeyPublicKey',
+          'failedAttempts',
+          'lockUntil',
+          'lastMethodLabel',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidStudentCode(data.uniqueCode)
+        && isValidWorkspaceId(data.workspaceCode)
+        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
+        && isValidOptionalPinHash(data.rollNoHash)
+        && isValidOptionalPinHash(data.setupCodeHash)
+        && data.activated is bool
+        && data.authMethod in ['none', 'passkey', 'device_key', 'password', 'hybrid']
+        && isValidOptionalPinHash(data.pinHash)
+        && data.webAuthnCredentialId is string && data.webAuthnCredentialId.size() <= 512
+        && data.webAuthnPublicKey is string && data.webAuthnPublicKey.size() <= 1024
+        && data.deviceKeyPublicKey is string && data.deviceKeyPublicKey.size() <= 256
+        && data.failedAttempts is number && data.failedAttempts >= 0 && data.failedAttempts <= 20
+        && data.lockUntil is number && data.lockUntil >= 0
+        && data.lastMethodLabel is string && data.lastMethodLabel.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeviceSession(data) {
+      return data.keys().hasAll([
+          'sessionKey',
+          'accountType',
+          'deviceId',
+          'deviceLabel',
+          'active',
+          'lastSeenAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'sessionKey',
+          'accountType',
+          'workspaceCode',
+          'pinAuthProof',
+          'deviceId',
+          'deviceLabel',
+          'active',
+          'lastSeenAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidSessionKey(data.sessionKey)
+        && data.accountType in ['teacher', 'student']
+        && (!('workspaceCode' in data) || data.workspaceCode == '' || isValidWorkspaceId(data.workspaceCode))
+        && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
+        && isValidDeviceId(data.deviceId)
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 64
+        && data.active is bool
+        && data.lastSeenAt is number && data.lastSeenAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isVerifiedWorkspaceEmailOwner(wsData) {
       return request.auth != null
         && request.auth.token.email is string
@@ -359,6 +456,137 @@ service cloud.firestore {
           || !get(/databases/$(database)/documents/workspaces/$(existing().workspaceCode)).data.hasPin);
     }
 
+    match /studentAuth/{uniqueCode} {
+      allow list: if false;
+      allow get: if isValidStudentCode(uniqueCode);
+
+      allow create: if isValidStudentCode(uniqueCode)
+        && isValidStudentAuth(incoming())
+        && incoming().uniqueCode == uniqueCode
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAuthorizedWorkspaceHost(incoming().workspaceCode, incoming().pinAuthProof);
+
+      allow update: if isValidStudentCode(uniqueCode)
+        && isValidStudentAuth(incoming())
+        && incoming().uniqueCode == existing().uniqueCode
+        && incoming().workspaceCode == existing().workspaceCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAuthorizedWorkspaceHost(existing().workspaceCode, incoming().pinAuthProof)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'rollNoHash',
+              'setupCodeHash',
+              'activated',
+              'authMethod',
+              'pinHash',
+              'webAuthnCredentialId',
+              'webAuthnPublicKey',
+              'deviceKeyPublicKey',
+              'failedAttempts',
+              'lockUntil',
+              'lastMethodLabel',
+              'pinAuthProof',
+              'updatedAt'
+            ])
+          )
+          || (
+            !existing().activated
+            && incoming().activated
+            && existing().lockUntil <= request.time.toMillis()
+            && incoming().setupCodeHash == ''
+            && incoming().failedAttempts == 0
+            && incoming().lockUntil == 0
+            && incoming().authMethod in ['passkey', 'device_key', 'password', 'hybrid']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'setupCodeHash',
+              'activated',
+              'authMethod',
+              'pinHash',
+              'webAuthnCredentialId',
+              'webAuthnPublicKey',
+              'deviceKeyPublicKey',
+              'failedAttempts',
+              'lockUntil',
+              'lastMethodLabel',
+              'updatedAt'
+            ])
+          )
+          || (
+            incoming().failedAttempts == existing().failedAttempts + 1
+            && incoming().failedAttempts <= 20
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'failedAttempts',
+              'lockUntil',
+              'updatedAt'
+            ])
+          )
+          || (
+            existing().activated
+            && existing().lockUntil <= request.time.toMillis()
+            && incoming().failedAttempts == 0
+            && incoming().lockUntil == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'failedAttempts',
+              'lockUntil',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    match /deviceSessions/{sessionKey} {
+      allow list: if false;
+      allow get: if isValidSessionKey(sessionKey);
+
+      allow create: if isValidSessionKey(sessionKey)
+        && isValidDeviceSession(incoming())
+        && incoming().sessionKey == sessionKey
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidSessionKey(sessionKey)
+        && isValidDeviceSession(incoming())
+        && incoming().sessionKey == existing().sessionKey
+        && incoming().accountType == existing().accountType
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            (!existing().active || existing().deviceId == incoming().deviceId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'deviceId',
+              'deviceLabel',
+              'active',
+              'lastSeenAt',
+              'workspaceCode',
+              'pinAuthProof',
+              'updatedAt'
+            ])
+          )
+          || (
+            'workspaceCode' in incoming()
+            && incoming().workspaceCode != ''
+            && isAuthorizedWorkspaceHost(incoming().workspaceCode, incoming().pinAuthProof)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'deviceId',
+              'deviceLabel',
+              'active',
+              'lastSeenAt',
+              'workspaceCode',
+              'pinAuthProof',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
     // ---------------- Live Classroom Helpers ----------------
     function isValidMeetingId(id) {
       return id is string && id.size() >= 6 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
@@ -479,6 +707,7 @@ service cloud.firestore {
           'handRaisedAt',
           'joinedAt',
           'lastHeartbeatAt',
+          'leftAt',
           'accumulatedSeconds',
           'pinAuthProof',
           'updatedAt'
@@ -487,12 +716,13 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.rollNo is string && data.rollNo.size() <= 32
         && data.role in ['teacher', 'student']
-        && data.lobbyStatus in ['waiting', 'admitted', 'denied', 'kicked']
+        && data.lobbyStatus in ['waiting', 'admitted', 'denied', 'kicked', 'left']
         && data.micMuted is bool
         && data.camOff is bool
         && data.handRaisedAt is number
         && data.joinedAt is number
         && data.lastHeartbeatAt is number
+        && (!('leftAt' in data) || (data.leftAt is number && data.leftAt >= 0))
         && data.accumulatedSeconds is number && data.accumulatedSeconds >= 0 && data.accumulatedSeconds <= 43200
         && (!('pinAuthProof' in data) || isValidOptionalPinHash(data.pinAuthProof))
         && data.updatedAt is timestamp;
@@ -645,14 +875,40 @@ service cloud.firestore {
             || (
               existing().role == 'student'
               && isValidStudentCode(participantId)
-              && existing().lobbyStatus != 'kicked'
-              && existing().lobbyStatus != 'denied'
+              && existing().lobbyStatus in ['waiting', 'admitted']
+              && (incoming().lobbyStatus == existing().lobbyStatus || incoming().lobbyStatus == 'left')
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'micMuted',
                 'camOff',
                 'handRaisedAt',
                 'lastHeartbeatAt',
                 'accumulatedSeconds',
+                'lobbyStatus',
+                'leftAt',
+                'updatedAt'
+              ])
+            )
+            || (
+              existing().role == 'student'
+              && isValidStudentCode(participantId)
+              && exists(/databases/$(database)/documents/studentPasses/$(participantId))
+              && !get(/databases/$(database)/documents/studentPasses/$(participantId)).data.revoked
+              && get(/databases/$(database)/documents/studentPasses/$(participantId)).data.workspaceCode
+                == getMeetingData(meetingId).workspaceCode
+              && getMeetingData(meetingId).status == 'live'
+              && !getMeetingData(meetingId).locked
+              && !(participantId in getMeetingData(meetingId).kickedCodes)
+              && incoming().lobbyStatus == 'waiting'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'name',
+                'rollNo',
+                'lobbyStatus',
+                'micMuted',
+                'camOff',
+                'handRaisedAt',
+                'joinedAt',
+                'lastHeartbeatAt',
+                'leftAt',
                 'updatedAt'
               ])
             )

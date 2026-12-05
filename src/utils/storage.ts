@@ -10,6 +10,7 @@ import {
   SyncPayload
 } from '../types/attendmark';
 import {
+  generateStudentSetupCode,
   generateUniqueStudentCode,
   getTodayIsoDate,
   isValidTeacherEmail,
@@ -88,6 +89,14 @@ export function ensureDbIntegrity(targetDb: unknown): { db: AttendMarkDb; mutate
       }
     } else {
       s.uniqueCode = generateUniqueStudentCode(usedCodes);
+      mutated = true;
+    }
+    const cleanSetup = typeof s.setupCode === 'string' ? s.setupCode.trim().toUpperCase() : '';
+    if (!/^[A-Z0-9]{4,12}$/.test(cleanSetup)) {
+      s.setupCode = generateStudentSetupCode();
+      mutated = true;
+    } else if (cleanSetup !== s.setupCode) {
+      s.setupCode = cleanSetup;
       mutated = true;
     }
   });

@@ -1150,7 +1150,12 @@ export const StudentShell: React.FC<StudentShellProps> = ({
               </div>
 
               <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-4">
-                <h3 className="font-bold text-slate-800 text-sm">Live Sync &amp; Offline Backup</h3>
+                <div>
+                  <h3 className="font-bold text-slate-800 text-sm">Live Sync &amp; Offline Backup</h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Single-Device Lock Active &middot; Log out below before signing in on another device.
+                  </p>
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <button
                     type="button"

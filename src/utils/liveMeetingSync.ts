@@ -220,6 +220,13 @@ export function subscribeMeeting(
   );
 }
 
+export interface UpsertParticipantJoinResult {
+  lobbyStatus: LobbyStatus;
+  accumulatedSeconds: number;
+  isRejoin: boolean;
+  needsAskToJoin: boolean;
+}
+
 export async function upsertParticipantJoin(params: {
   meetingId: string;
   participantId: string;
@@ -230,30 +237,117 @@ export async function upsertParticipantJoin(params: {
   micMuted: boolean;
   camOff: boolean;
   pinAuthProof?: string;
-}): Promise<void> {
+}): Promise<UpsertParticipantJoinResult> {
   const now = Date.now();
-  const payload: Record<string, unknown> = {
-    participantId: params.participantId,
-    name: params.name.slice(0, 120) || 'Participant',
-    rollNo: (params.rollNo || '').slice(0, 32),
-    role: params.role,
-    lobbyStatus: params.lobbyStatus,
-    micMuted: params.micMuted,
-    camOff: params.camOff,
-    handRaisedAt: 0,
-    joinedAt: now,
-    lastHeartbeatAt: now,
-    accumulatedSeconds: 0,
-    updatedAt: serverTimestamp()
-  };
-  if (params.role === 'teacher' && params.pinAuthProof !== undefined) {
-    payload.pinAuthProof = params.pinAuthProof;
-  }
+  const docRef = doc(firestore, 'meetings', params.meetingId, 'participants', params.participantId);
   const path = `meetings/${params.meetingId}/participants/${params.participantId}`;
+
   try {
-    await setDoc(doc(firestore, 'meetings', params.meetingId, 'participants', params.participantId), payload);
+    const existingSnap = await getDoc(docRef);
+    if (existingSnap.exists()) {
+      const existingData = existingSnap.data() as {
+        lobbyStatus?: LobbyStatus;
+        accumulatedSeconds?: number;
+      };
+      const prevStatus = existingData.lobbyStatus || 'left';
+      const prevSeconds = Math.max(0, Number(existingData.accumulatedSeconds) || 0);
+
+      if (params.role === 'teacher') {
+        await updateDoc(docRef, {
+          name: params.name.slice(0, 120) || 'Teacher',
+          rollNo: (params.rollNo || '').slice(0, 32),
+          lobbyStatus: 'admitted',
+          micMuted: params.micMuted,
+          camOff: params.camOff,
+          handRaisedAt: 0,
+          joinedAt: now,
+          lastHeartbeatAt: now,
+          leftAt: 0,
+          ...(params.pinAuthProof !== undefined ? { pinAuthProof: params.pinAuthProof } : {}),
+          updatedAt: serverTimestamp()
+        });
+        return {
+          lobbyStatus: 'admitted',
+          accumulatedSeconds: prevSeconds,
+          isRejoin: true,
+          needsAskToJoin: false
+        };
+      }
+
+      // Student already has a record in this meeting: if already waiting, resume waiting;
+      // otherwise prompt them to "Ask to Join Again" before transitioning to 'waiting'.
+      if (prevStatus === 'waiting') {
+        return {
+          lobbyStatus: 'waiting',
+          accumulatedSeconds: prevSeconds,
+          isRejoin: true,
+          needsAskToJoin: false
+        };
+      }
+
+      return {
+        lobbyStatus: prevStatus,
+        accumulatedSeconds: prevSeconds,
+        isRejoin: true,
+        needsAskToJoin: true
+      };
+    }
+
+    const payload: Record<string, unknown> = {
+      participantId: params.participantId,
+      name: params.name.slice(0, 120) || 'Participant',
+      rollNo: (params.rollNo || '').slice(0, 32),
+      role: params.role,
+      lobbyStatus: params.lobbyStatus,
+      micMuted: params.micMuted,
+      camOff: params.camOff,
+      handRaisedAt: 0,
+      joinedAt: now,
+      lastHeartbeatAt: now,
+      leftAt: 0,
+      accumulatedSeconds: 0,
+      updatedAt: serverTimestamp()
+    };
+    if (params.role === 'teacher' && params.pinAuthProof !== undefined) {
+      payload.pinAuthProof = params.pinAuthProof;
+    }
+    await setDoc(docRef, payload);
+    return {
+      lobbyStatus: params.lobbyStatus,
+      accumulatedSeconds: 0,
+      isRejoin: false,
+      needsAskToJoin: false
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function requestParticipantRejoin(params: {
+  meetingId: string;
+  participantId: string;
+  name: string;
+  rollNo: string;
+  micMuted: boolean;
+  camOff: boolean;
+}): Promise<void> {
+  const now = Date.now();
+  const path = `meetings/${params.meetingId}/participants/${params.participantId}`;
+  try {
+    await updateDoc(doc(firestore, 'meetings', params.meetingId, 'participants', params.participantId), {
+      name: params.name.slice(0, 120) || 'Participant',
+      rollNo: (params.rollNo || '').slice(0, 32),
+      lobbyStatus: 'waiting',
+      micMuted: params.micMuted,
+      camOff: params.camOff,
+      handRaisedAt: 0,
+      joinedAt: now,
+      lastHeartbeatAt: now,
+      leftAt: 0,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
@@ -265,6 +359,7 @@ export async function updateParticipantState(
     camOff?: boolean;
     handRaisedAt?: number;
     lastHeartbeatAt?: number;
+    leftAt?: number;
     accumulatedSeconds?: number;
     lobbyStatus?: LobbyStatus;
     pinAuthProof?: string;

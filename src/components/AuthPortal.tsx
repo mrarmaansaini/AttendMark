@@ -6,21 +6,43 @@ import {
   CheckCircle2,
   Cloud,
   FileUp,
+  Fingerprint,
   GraduationCap,
   KeyRound,
+  Lock,
   LogIn,
   Mail,
   ShieldCheck,
+  Smartphone,
   UserCheck
 } from 'lucide-react';
-import { AttendMarkDb, SavedTeacherAccount, StudentPassPayload, ToastType } from '../types/attendmark';
+import {
+  AttendMarkDb,
+  SavedTeacherAccount,
+  StudentAuthDoc,
+  StudentAuthMethod,
+  StudentPassPayload,
+  ToastType
+} from '../types/attendmark';
 import {
   COUNTRY_DIAL_CODES,
   isValidTeacherEmail,
   normalizeTeacherEmail
 } from '../utils/attendmarkHelpers';
-import { formatCloudErrorMessage, prepareTeacherAuthForVerification } from '../utils/cloudSync';
+import {
+  formatCloudErrorMessage,
+  lookupStudentLoginState,
+  prepareTeacherAuthForVerification,
+  recordStudentAuthFailure,
+  verifyAndActivateStudent,
+  verifyStudentPasswordInCloud
+} from '../utils/cloudSync';
 import { normalizePhoneNumberE164 } from '../utils/otpVerification';
+import {
+  formatRemainingCooldown,
+  registerStudentDeviceCredential,
+  verifyStudentDeviceCredential
+} from '../utils/studentSecurity';
 import { getStoredStudentPass, saveStoredStudentPass } from '../utils/storage';
 import { PWAInstallButton } from './PWAInstallButton';
 import { VerificationFlowCard } from './VerificationFlowCard';
@@ -94,8 +116,19 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [resetSentMsg, setResetSentMsg] = useState('');
   const [resetBusy, setResetBusy] = useState(false);
 
-  // Student login state
+  // Student login & anti-impersonation verification state
   const [studentCode, setStudentCode] = useState('');
+  const [studentStage, setStudentStage] = useState<'lookup' | 'activate' | 'unlock' | 'blocked'>('lookup');
+  const [studentAuthDoc, setStudentAuthDoc] = useState<StudentAuthDoc | null>(null);
+  const [studentPassPreview, setStudentPassPreview] = useState<StudentPassPayload | null>(null);
+  const [studentBlockedMsg, setStudentBlockedMsg] = useState('');
+  const [actRollNo, setActRollNo] = useState('');
+  const [actSetupCode, setActSetupCode] = useState('');
+  const [actMethod, setActMethod] = useState<'hybrid' | 'passkey' | 'password'>('hybrid');
+  const [actPin, setActPin] = useState('');
+  const [unlockPin, setUnlockPin] = useState('');
+  const [useBackupPin, setUseBackupPin] = useState(false);
+  const [cooldownTick, setCooldownTick] = useState(0);
   const [studentError, setStudentError] = useState('');
   const [studentBusy, setStudentBusy] = useState(false);
   const [studentStatusMsg, setStudentStatusMsg] = useState('');
@@ -104,6 +137,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   useEffect(() => {
     setPortalMode(initialMode);
   }, [initialMode]);
+
+  useEffect(() => {
+    if (!studentAuthDoc || studentAuthDoc.lockUntil <= Date.now()) return;
+    const timer = setInterval(() => {
+      setCooldownTick((t) => t + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [studentAuthDoc]);
 
   useEffect(() => {
     if (savedAccounts.length === 1 && !loginEmail) {
@@ -267,15 +308,204 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
-  const handleStudentSubmit = async (e: React.FormEvent) => {
+  const resetStudentFlow = () => {
+    setStudentStage('lookup');
+    setStudentAuthDoc(null);
+    setStudentPassPreview(null);
+    setStudentBlockedMsg('');
+    setActRollNo('');
+    setActSetupCode('');
+    setActPin('');
+    setUnlockPin('');
+    setUseBackupPin(false);
+    setStudentError('');
+  };
+
+  const handleStudentLookup = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanCode = studentCode.trim().toUpperCase();
+    if (!cleanCode) {
+      setStudentError('Please enter your Unique Student ID.');
+      return;
+    }
     setStudentError('');
     setStudentBusy(true);
     try {
-      const err = await onStudentLogin(studentCode);
-      if (err) {
-        setStudentError(err);
+      const state = await lookupStudentLoginState(cleanCode);
+      if (state.status === 'revoked') {
+        setStudentError('This Unique Student ID has been deactivated by your teacher.');
+        return;
       }
+      if (state.status === 'not_found') {
+        // Offline / local pass fallback only if genuinely not in cloud or offline
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          const err = await onStudentLogin(cleanCode);
+          if (err) setStudentError(err);
+          return;
+        }
+        setStudentError('No student account found for that Unique ID. Verify with your teacher.');
+        return;
+      }
+
+      setStudentPassPreview(state.pass);
+      setStudentAuthDoc(state.authDoc);
+
+      if (state.lockedByOtherDevice) {
+        setStudentBlockedMsg(
+          `This Student ID is already logged in on another device (${state.activeDeviceLabel || 'another browser'}). Log out from that device first, or ask your teacher to release the device lock.`
+        );
+        setStudentStage('blocked');
+        return;
+      }
+
+      if (!state.authDoc || !state.authDoc.activated) {
+        setActRollNo('');
+        setActSetupCode('');
+        setActPin('');
+        setActMethod('hybrid');
+        setStudentStage('activate');
+      } else {
+        setUnlockPin('');
+        setUseBackupPin(state.authDoc.authMethod === 'password');
+        setStudentStage('unlock');
+      }
+    } catch (err) {
+      // Allow offline cache login strictly when cloud is unreachable
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        const offlineErr = await onStudentLogin(cleanCode);
+        if (offlineErr) setStudentError(offlineErr);
+        else return;
+      } else {
+        setStudentError(formatCloudErrorMessage(err));
+      }
+    } finally {
+      setStudentBusy(false);
+    }
+  };
+
+  const handleStudentActivateSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanCode = studentCode.trim().toUpperCase();
+    setStudentError('');
+
+    if (!actRollNo.trim()) {
+      setStudentError('Enter your Roll Number to verify your identity.');
+      return;
+    }
+    if (studentAuthDoc?.setupCodeHash && !actSetupCode.trim()) {
+      setStudentError('Enter the 6-character One-Time Setup Code shared by your teacher.');
+      return;
+    }
+    if ((actMethod === 'password' || actMethod === 'hybrid') && actPin.trim().length < 6) {
+      setStudentError('Choose a Password / PIN of at least 6 characters.');
+      return;
+    }
+
+    setStudentBusy(true);
+    try {
+      let chosenMethod: StudentAuthMethod = 'password';
+      let webAuthnCredentialId = '';
+      let webAuthnPublicKey = '';
+      let deviceKeyPublicKey = '';
+      let methodLabel = 'Password / PIN';
+
+      if (actMethod === 'passkey' || actMethod === 'hybrid') {
+        const reg = await registerStudentDeviceCredential({
+          uniqueCode: cleanCode,
+          studentName: studentPassPreview?.student.name || cleanCode,
+          preferPasskey: true
+        });
+        webAuthnCredentialId = reg.webAuthnCredentialId;
+        webAuthnPublicKey = reg.webAuthnPublicKey;
+        deviceKeyPublicKey = reg.deviceKeyPublicKey;
+
+        if (actMethod === 'hybrid') {
+          chosenMethod = 'hybrid';
+          methodLabel = reg.usedPasskey
+            ? 'Passkey + Backup Password'
+            : 'Device Key + Backup Password';
+        } else {
+          chosenMethod = reg.usedPasskey ? 'passkey' : 'device_key';
+          methodLabel = reg.usedPasskey ? 'Fingerprint / Face Passkey' : 'Passwordless Device Key';
+        }
+      }
+
+      const updatedDoc = await verifyAndActivateStudent({
+        uniqueCode: cleanCode,
+        rollNo: actRollNo.trim(),
+        setupCode: actSetupCode.trim(),
+        authMethod: chosenMethod,
+        pin: actMethod === 'passkey' ? undefined : actPin.trim(),
+        webAuthnCredentialId,
+        webAuthnPublicKey,
+        deviceKeyPublicKey,
+        lastMethodLabel: methodLabel
+      });
+      setStudentAuthDoc(updatedDoc);
+
+      const loginErr = await onStudentLogin(cleanCode);
+      if (loginErr) {
+        setStudentError(loginErr);
+      }
+    } catch (err) {
+      // Refresh cooldown doc if locked
+      const refreshed = await lookupStudentLoginState(cleanCode).catch(() => null);
+      if (refreshed && refreshed.status === 'ready' && refreshed.authDoc) {
+        setStudentAuthDoc(refreshed.authDoc);
+      }
+      setStudentError(formatCloudErrorMessage(err));
+    } finally {
+      setStudentBusy(false);
+    }
+  };
+
+  const handleStudentDeviceUnlock = async () => {
+    if (!studentAuthDoc) return;
+    const cleanCode = studentCode.trim().toUpperCase();
+    if (studentAuthDoc.lockUntil > Date.now()) {
+      setStudentError(
+        `Account temporarily locked. Try again in ${formatRemainingCooldown(studentAuthDoc.lockUntil)}.`
+      );
+      return;
+    }
+
+    setStudentError('');
+    setStudentBusy(true);
+    try {
+      const res = await verifyStudentDeviceCredential(cleanCode, studentAuthDoc);
+      if (!res.ok) {
+        const fail = await recordStudentAuthFailure(cleanCode, studentAuthDoc);
+        setStudentAuthDoc((prev) =>
+          prev ? { ...prev, failedAttempts: fail.failedAttempts, lockUntil: fail.lockUntil } : prev
+        );
+        setStudentError(res.reason);
+        return;
+      }
+      const loginErr = await onStudentLogin(cleanCode);
+      if (loginErr) setStudentError(loginErr);
+    } catch (err) {
+      setStudentError(formatCloudErrorMessage(err));
+    } finally {
+      setStudentBusy(false);
+    }
+  };
+
+  const handleStudentPasswordUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!studentAuthDoc) return;
+    const cleanCode = studentCode.trim().toUpperCase();
+    setStudentError('');
+    setStudentBusy(true);
+    try {
+      await verifyStudentPasswordInCloud(cleanCode, unlockPin.trim(), studentAuthDoc);
+      const loginErr = await onStudentLogin(cleanCode);
+      if (loginErr) setStudentError(loginErr);
+    } catch (err) {
+      const refreshed = await lookupStudentLoginState(cleanCode).catch(() => null);
+      if (refreshed && refreshed.status === 'ready' && refreshed.authDoc) {
+        setStudentAuthDoc(refreshed.authDoc);
+      }
+      setStudentError(formatCloudErrorMessage(err));
     } finally {
       setStudentBusy(false);
     }
@@ -841,47 +1071,417 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             {/* STUDENT ENTRY PANEL */}
             {portalMode === 'student' && (
               <div className="space-y-4 pt-1">
-                <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-100 text-xs text-sky-900 flex items-start space-x-2.5">
-                  <KeyRound className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
-                  <span>
-                    Enter the <strong>Unique Student ID</strong> given by your teacher (e.g.{' '}
-                    <span className="font-mono font-bold">AM-48291A</span>) to open your account
-                    from any phone, tablet, or computer.
-                  </span>
-                </div>
+                {(() => {
+                  void cooldownTick;
+                  const isCooldown = Boolean(studentAuthDoc && studentAuthDoc.lockUntil > Date.now());
+                  const cooldownText =
+                    isCooldown && studentAuthDoc
+                      ? formatRemainingCooldown(studentAuthDoc.lockUntil)
+                      : '';
 
-                <form onSubmit={handleStudentSubmit} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      Student Unique ID *
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={studentCode}
-                      onChange={(e) => {
-                        setStudentCode(e.target.value);
-                        setStudentError('');
-                      }}
-                      placeholder="e.g. AM-48291A"
-                      autoComplete="off"
-                      className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-mono font-bold uppercase tracking-wider focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
-                    />
-                  </div>
+                  if (studentStage === 'blocked') {
+                    return (
+                      <div className="space-y-3">
+                        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                          <div className="flex items-center space-x-2 text-amber-900">
+                            <Smartphone className="w-4 h-4 text-amber-700 shrink-0" />
+                            <h4 className="text-sm font-bold">Already Active on Another Device</h4>
+                          </div>
+                          <p className="text-xs text-amber-900 leading-relaxed">
+                            {studentBlockedMsg}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={resetStudentFlow}
+                            className="flex-1 py-2.5 px-4 border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs rounded-xl transition whitespace-nowrap"
+                          >
+                            Use Different ID
+                          </button>
+                          <button
+                            type="button"
+                            disabled={studentBusy}
+                            onClick={(ev) => void handleStudentLookup(ev)}
+                            className="flex-1 py-2.5 px-4 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl transition whitespace-nowrap"
+                          >
+                            {studentBusy ? 'Checking...' : 'Check Lock Again'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }
 
-                  {studentError && (
-                    <p className="text-xs font-semibold text-rose-600">{studentError}</p>
-                  )}
+                  if (studentStage === 'activate') {
+                    return (
+                      <div className="space-y-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <h4 className="text-sm font-bold text-slate-900">
+                              Activate Student ID
+                            </h4>
+                            <p className="text-[11px] text-slate-500">
+                              <span className="font-mono font-bold text-sky-700">
+                                {studentCode.trim().toUpperCase()}
+                              </span>
+                              {studentPassPreview?.student?.name
+                                ? ` · ${studentPassPreview.student.name}`
+                                : ''}
+                              {' · First-time verification'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={resetStudentFlow}
+                            className="text-xs font-semibold text-sky-700 hover:underline flex items-center space-x-1 shrink-0"
+                          >
+                            <ArrowLeft className="w-3.5 h-3.5" />
+                            <span>Change ID</span>
+                          </button>
+                        </div>
 
-                  <button
-                    type="submit"
-                    disabled={studentBusy}
-                    className="w-full py-2.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 whitespace-nowrap"
-                  >
-                    <ArrowRightCircle className="w-4 h-4" />
-                    <span>{studentBusy ? 'Opening Your Account...' : 'Open My Student Account'}</span>
-                  </button>
-                </form>
+                        {isCooldown && (
+                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold flex items-center justify-between gap-2">
+                            <span>Too many wrong tries. Locked for safety.</span>
+                            <span className="font-mono tabular-nums">{cooldownText}</span>
+                          </div>
+                        )}
+
+                        <form onSubmit={handleStudentActivateSubmit} className="space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                                Roll / Seat Number *
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                value={actRollNo}
+                                onChange={(e) => {
+                                  setActRollNo(e.target.value);
+                                  setStudentError('');
+                                }}
+                                placeholder="e.g. 101"
+                                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                                One-Time Setup Code {studentAuthDoc?.setupCodeHash ? '*' : '(If given)'}
+                              </label>
+                              <input
+                                type="text"
+                                required={Boolean(studentAuthDoc?.setupCodeHash)}
+                                value={actSetupCode}
+                                onChange={(e) => {
+                                  setActSetupCode(e.target.value.toUpperCase());
+                                  setStudentError('');
+                                }}
+                                placeholder="e.g. K7P9M2"
+                                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono font-bold uppercase tracking-wider focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <p className="text-xs font-semibold text-slate-600 mb-1.5">
+                              Choose How to Unlock Future Logins
+                            </p>
+                            <div className="grid grid-cols-3 gap-1.5 p-1 bg-slate-100 rounded-xl">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActMethod('hybrid');
+                                  setStudentError('');
+                                }}
+                                className={`py-2 px-2 rounded-lg text-[11px] font-bold transition whitespace-nowrap ${
+                                  actMethod === 'hybrid'
+                                    ? 'bg-white text-sky-700 shadow-sm'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Passkey + PIN
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActMethod('passkey');
+                                  setStudentError('');
+                                }}
+                                className={`py-2 px-2 rounded-lg text-[11px] font-bold transition whitespace-nowrap ${
+                                  actMethod === 'passkey'
+                                    ? 'bg-white text-sky-700 shadow-sm'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Device Lock Only
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActMethod('password');
+                                  setStudentError('');
+                                }}
+                                className={`py-2 px-2 rounded-lg text-[11px] font-bold transition whitespace-nowrap ${
+                                  actMethod === 'password'
+                                    ? 'bg-white text-sky-700 shadow-sm'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                Password Only
+                              </button>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1.5 leading-relaxed">
+                              {actMethod === 'hybrid'
+                                ? 'Binds fingerprint / face passkey (or cryptographic device key) plus a backup password.'
+                                : actMethod === 'passkey'
+                                  ? 'No password needed — locked directly to this device’s biometric passkey or key.'
+                                  : 'Protects your ID with a personal 6+ character password.'}
+                            </p>
+                          </div>
+
+                          {(actMethod === 'hybrid' || actMethod === 'password') && (
+                            <div>
+                              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                                {actMethod === 'hybrid'
+                                  ? 'Backup Password / PIN * (Min 6 chars)'
+                                  : 'Create Password / PIN * (Min 6 chars)'}
+                              </label>
+                              <input
+                                type="password"
+                                required
+                                minLength={6}
+                                value={actPin}
+                                onChange={(e) => {
+                                  setActPin(e.target.value);
+                                  setStudentError('');
+                                }}
+                                placeholder="At least 6 characters"
+                                autoComplete="new-password"
+                                className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                              />
+                            </div>
+                          )}
+
+                          {studentError && (
+                            <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                              {studentError}
+                            </p>
+                          )}
+
+                          <button
+                            type="submit"
+                            disabled={studentBusy || isCooldown}
+                            className="w-full py-2.5 px-4 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                          >
+                            <ShieldCheck className="w-4 h-4" />
+                            <span>
+                              {studentBusy
+                                ? 'Verifying & Activating...'
+                                : 'Verify & Activate Account'}
+                            </span>
+                          </button>
+                        </form>
+                      </div>
+                    );
+                  }
+
+                  if (studentStage === 'unlock' && studentAuthDoc) {
+                    const supportsDevice =
+                      studentAuthDoc.authMethod === 'passkey' ||
+                      studentAuthDoc.authMethod === 'device_key' ||
+                      studentAuthDoc.authMethod === 'hybrid';
+                    const hasPasswordOption =
+                      studentAuthDoc.authMethod === 'password' ||
+                      (studentAuthDoc.authMethod === 'hybrid' && Boolean(studentAuthDoc.pinHash));
+
+                    return (
+                      <div className="space-y-3.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <h4 className="text-sm font-bold text-slate-900">
+                              Verify Your Identity
+                            </h4>
+                            <p className="text-[11px] text-slate-500">
+                              <span className="font-mono font-bold text-sky-700">
+                                {studentAuthDoc.uniqueCode}
+                              </span>
+                              {studentPassPreview?.student?.name
+                                ? ` · ${studentPassPreview.student.name}`
+                                : ''}
+                              {` · ${studentAuthDoc.lastMethodLabel}`}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={resetStudentFlow}
+                            className="text-xs font-semibold text-sky-700 hover:underline flex items-center space-x-1 shrink-0"
+                          >
+                            <ArrowLeft className="w-3.5 h-3.5" />
+                            <span>Change ID</span>
+                          </button>
+                        </div>
+
+                        {isCooldown && (
+                          <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-semibold flex items-center justify-between gap-2">
+                            <span>Too many wrong tries. Try again after cooldown or ask your teacher to reset.</span>
+                            <span className="font-mono tabular-nums shrink-0">{cooldownText}</span>
+                          </div>
+                        )}
+
+                        {supportsDevice && !useBackupPin && (
+                          <div className="space-y-3">
+                            <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start space-x-2.5">
+                              <Fingerprint className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+                              <span>
+                                This Student ID is bound to your registered device passkey / key to
+                                block fake logins.
+                              </span>
+                            </div>
+
+                            {studentError && (
+                              <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                                {studentError}
+                              </p>
+                            )}
+
+                            <button
+                              type="button"
+                              disabled={studentBusy || isCooldown}
+                              onClick={() => void handleStudentDeviceUnlock()}
+                              className="w-full py-2.5 px-4 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                            >
+                              <Fingerprint className="w-4 h-4" />
+                              <span>
+                                {studentBusy
+                                  ? 'Verifying Device Key...'
+                                  : 'Unlock with Device Passkey / Key'}
+                              </span>
+                            </button>
+
+                            {hasPasswordOption && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUseBackupPin(true);
+                                  setStudentError('');
+                                }}
+                                className="w-full text-center text-xs font-semibold text-sky-700 hover:underline"
+                              >
+                                Use Backup Password / PIN instead
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {(!supportsDevice || useBackupPin) && (
+                          <form onSubmit={handleStudentPasswordUnlock} className="space-y-3">
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-semibold text-slate-600">
+                                  Personal Password / PIN *
+                                </label>
+                                {supportsDevice && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setUseBackupPin(false);
+                                      setStudentError('');
+                                    }}
+                                    className="text-[11px] font-semibold text-sky-700 hover:underline"
+                                  >
+                                    Use Passkey instead
+                                  </button>
+                                )}
+                              </div>
+                              <input
+                                type="password"
+                                required
+                                value={unlockPin}
+                                onChange={(e) => {
+                                  setUnlockPin(e.target.value);
+                                  setStudentError('');
+                                }}
+                                placeholder="Enter your Password / PIN"
+                                autoComplete="current-password"
+                                className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-mono tracking-widest focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                              />
+                            </div>
+
+                            {studentError && (
+                              <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                                {studentError}
+                              </p>
+                            )}
+
+                            <button
+                              type="submit"
+                              disabled={studentBusy || isCooldown}
+                              className="w-full py-2.5 px-4 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                            >
+                              <Lock className="w-4 h-4" />
+                              <span>
+                                {studentBusy ? 'Verifying...' : 'Unlock Student Account'}
+                              </span>
+                            </button>
+
+                            <p className="text-[11px] text-slate-500 text-center">
+                              Forgot your password? Ask your teacher to reset it from Student
+                              Management.
+                            </p>
+                          </form>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <>
+                      <div className="p-3.5 rounded-xl bg-sky-50 border border-sky-200 text-xs text-sky-900 flex items-start space-x-2.5">
+                        <KeyRound className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                        <span>
+                          Enter your <strong>Unique Student ID</strong> (e.g.{' '}
+                          <span className="font-mono font-bold">AM-48291A</span>). New IDs verify
+                          your Roll No &amp; One-Time Setup Code; active IDs verify your Passkey or
+                          Password.
+                        </span>
+                      </div>
+
+                      <form onSubmit={handleStudentLookup} className="space-y-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Student Unique ID *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={studentCode}
+                            onChange={(e) => {
+                              setStudentCode(e.target.value);
+                              setStudentError('');
+                            }}
+                            placeholder="e.g. AM-48291A"
+                            autoComplete="off"
+                            className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-mono font-bold uppercase tracking-wider focus:ring-2 focus:ring-sky-500/20 focus:border-sky-500 focus:outline-none"
+                          />
+                        </div>
+
+                        {studentError && (
+                          <p className="text-xs font-semibold text-rose-600">{studentError}</p>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={studentBusy}
+                          className="w-full py-2.5 px-4 bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                        >
+                          <ArrowRightCircle className="w-4 h-4" />
+                          <span>{studentBusy ? 'Checking ID...' : 'Continue to Verification'}</span>
+                        </button>
+                      </form>
+                    </>
+                  );
+                })()}
 
                 {/* Offline JSON Backup Fallback */}
                 <div className="pt-3 border-t border-slate-100 space-y-2">

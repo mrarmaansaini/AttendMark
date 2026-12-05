@@ -71,6 +71,36 @@ export function generateUniqueStudentCode(existingSet?: Set<string>): string {
   return code;
 }
 
+export function generateStudentSetupCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = '';
+  for (let i = 0; i < 6; i++) {
+    out += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return out;
+}
+
+export async function hashStudentRoll(uniqueCode: string, rollNo: string): Promise<string> {
+  const cleanCode = String(uniqueCode || '').trim().toUpperCase();
+  const cleanRoll = String(rollNo || '').trim().toLowerCase();
+  if (!cleanCode || !cleanRoll) return '';
+  return sha256Hex(`attendmark_roll:${cleanCode}:${cleanRoll}`);
+}
+
+export async function hashStudentSetupCode(uniqueCode: string, setupCode: string): Promise<string> {
+  const cleanCode = String(uniqueCode || '').trim().toUpperCase();
+  const cleanSetup = String(setupCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (!cleanCode || !cleanSetup) return '';
+  return sha256Hex(`attendmark_setup:${cleanCode}:${cleanSetup}`);
+}
+
+export async function hashStudentPin(uniqueCode: string, pin: string): Promise<string> {
+  const cleanCode = String(uniqueCode || '').trim().toUpperCase();
+  const cleanPin = String(pin || '').trim();
+  if (!cleanCode || !cleanPin) return '';
+  return sha256Hex(`attendmark_stupin:${cleanCode}:${cleanPin}`);
+}
+
 export function getTodayIsoDate(): string {
   const d = new Date();
   const year = d.getFullYear();

@@ -16,18 +16,23 @@ import {
 } from './types/attendmark';
 import {
   generateWorkspaceCode,
+  hashTeacherEmail,
+  hashTeacherPin,
   isValidTeacherEmail,
   normalizeTeacherEmail
 } from './utils/attendmarkHelpers';
 import { normalizePhoneNumberE164 } from './utils/otpVerification';
 import {
+  claimDeviceSession,
   connectCloudWorkspace,
   deleteCloudWorkspace,
   fetchStudentPassFromCloud,
   formatCloudErrorMessage,
   registerCloudWorkspace,
+  releaseDeviceSession,
   sendTeacherPasswordResetLink,
-  signOutFirebaseAuth
+  signOutFirebaseAuth,
+  subscribeDeviceSession
 } from './utils/cloudSync';
 import {
   buildStudentPortalContext,
@@ -84,6 +89,78 @@ export function App() {
     }, 3400);
   }, []);
 
+  // Single-device real-time enforcement for restored or active sessions (both Teacher & Student)
+  useEffect(() => {
+    if (!session) return;
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+
+    const forceSignOutRemote = (reason: string) => {
+      if (cancelled) return;
+      const wasStudent = session.role === 'student';
+      void signOutFirebaseAuth();
+      setSessionState(null);
+      setAuthInitialMode(wasStudent ? 'student' : 'teacher');
+      showToast(reason, 'warning');
+    };
+
+    const startGuard = async () => {
+      try {
+        if (session.role === 'teacher' && isValidTeacherEmail(session.teacherEmail)) {
+          const emailHash = await hashTeacherEmail(session.teacherEmail);
+          if (cancelled) return;
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            const pinAuthProof = await hashTeacherPin(session.teacherEmail, db.profile.teacherPin);
+            await claimDeviceSession({
+              accountType: 'teacher',
+              identifier: emailHash,
+              workspaceCode: session.workspaceCode || db.profile.workspaceCode || '',
+              pinAuthProof
+            }).catch((err) => {
+              if (err instanceof Error && err.message.includes('already logged in on another device')) {
+                forceSignOutRemote(err.message);
+                return Promise.reject(err);
+              }
+            });
+          }
+          if (cancelled) return;
+          unsub = subscribeDeviceSession({
+            accountType: 'teacher',
+            identifier: emailHash,
+            onInvalidated: forceSignOutRemote
+          });
+        } else if (session.role === 'student' && session.uniqueCode) {
+          const cleanCode = session.uniqueCode.trim().toUpperCase();
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            await claimDeviceSession({
+              accountType: 'student',
+              identifier: cleanCode
+            }).catch((err) => {
+              if (err instanceof Error && err.message.includes('already logged in on another device')) {
+                forceSignOutRemote(err.message);
+                return Promise.reject(err);
+              }
+            });
+          }
+          if (cancelled) return;
+          unsub = subscribeDeviceSession({
+            accountType: 'student',
+            identifier: cleanCode,
+            onInvalidated: forceSignOutRemote
+          });
+        }
+      } catch {
+        // Handled by forceSignOutRemote when conflicted
+      }
+    };
+
+    void startGuard();
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, [session, db.profile.teacherPin, db.profile.workspaceCode, showToast]);
+
   const savedAccounts = useMemo(() => getAllTeacherAccounts(db), [db]);
 
   const handleTeacherSignIn = useCallback(
@@ -134,6 +211,7 @@ export function App() {
             msg.includes('Too many failed login attempts') ||
             msg.includes('does not match this Workspace Sync Code') ||
             msg.includes('Invalid Workspace Sync Code') ||
+            msg.includes('already logged in on another device') ||
             msg.includes('disabled');
           if (isAuthFailure || !matchedLocal) {
             return msg;
@@ -258,13 +336,18 @@ export function App() {
         return 'Please enter your Unique Student ID.';
       }
 
-      // 1. Try live cloud lookup by Unique Student ID first (works on any device!)
+      // 1. Try live cloud lookup & single-device claim by Unique Student ID first
       try {
         const cloudRes = await fetchStudentPassFromCloud(cleanCode);
         if (cloudRes.status === 'revoked') {
           return 'This Unique Student ID has been deactivated by your teacher.';
         }
         if (cloudRes.status === 'found') {
+          await claimDeviceSession({
+            accountType: 'student',
+            identifier: cleanCode,
+            workspaceCode: cloudRes.pass.workspaceCode || ''
+          });
           setPassVersion((v) => v + 1);
           setSessionState({
             role: 'student',
@@ -275,7 +358,10 @@ export function App() {
           showToast(`Welcome, ${cloudRes.pass.student.name}!`, 'success');
           return null;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('already logged in on another device')) {
+          return err.message;
+        }
         // Offline or network error — fall back cleanly to local caches below
       }
 
@@ -340,16 +426,52 @@ export function App() {
   }, []);
 
   const handleLogout = useCallback(() => {
-    const wasStudent = session?.role === 'student';
-    void signOutFirebaseAuth();
+    const activeSess = session;
+    const activeDb = db;
+    const wasStudent = activeSess?.role === 'student';
+
     setSessionState(null);
     setAuthInitialMode(wasStudent ? 'student' : 'teacher');
     showToast('Logged out to portal switcher.', 'info');
-  }, [session?.role, showToast]);
+
+    void (async () => {
+      try {
+        if (activeSess?.role === 'teacher' && isValidTeacherEmail(activeSess.teacherEmail)) {
+          const emailHash = await hashTeacherEmail(activeSess.teacherEmail);
+          const pinAuthProof = await hashTeacherPin(activeSess.teacherEmail, activeDb.profile.teacherPin);
+          await releaseDeviceSession({
+            accountType: 'teacher',
+            identifier: emailHash,
+            workspaceCode: activeSess.workspaceCode || activeDb.profile.workspaceCode || '',
+            pinAuthProof
+          });
+        } else if (activeSess?.role === 'student' && activeSess.uniqueCode) {
+          await releaseDeviceSession({
+            accountType: 'student',
+            identifier: activeSess.uniqueCode
+          });
+        }
+      } finally {
+        await signOutFirebaseAuth();
+      }
+    })();
+  }, [session, db, showToast]);
 
   const handleDeleteTeacherAccount = useCallback(() => {
     const targetDb = db;
-    void deleteCloudWorkspace(targetDb);
+    void (async () => {
+      if (isValidTeacherEmail(targetDb.profile.email)) {
+        const emailHash = await hashTeacherEmail(targetDb.profile.email);
+        const pinAuthProof = await hashTeacherPin(targetDb.profile.email, targetDb.profile.teacherPin);
+        await releaseDeviceSession({
+          accountType: 'teacher',
+          identifier: emailHash,
+          workspaceCode: targetDb.profile.workspaceCode || '',
+          pinAuthProof
+        });
+      }
+      await deleteCloudWorkspace(targetDb);
+    })();
 
     const emailKey = normalizeTeacherEmail(targetDb.profile.email);
     const store = loadTeachersStore();

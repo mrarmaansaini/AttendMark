@@ -382,12 +382,13 @@
         "name": { "type": "string", "maxLength": 120 },
         "rollNo": { "type": "string", "maxLength": 32 },
         "role": { "type": "string", "enum": ["teacher", "student"] },
-        "lobbyStatus": { "type": "string", "enum": ["waiting", "admitted", "denied", "kicked"] },
+        "lobbyStatus": { "type": "string", "enum": ["waiting", "admitted", "denied", "kicked", "left"] },
         "micMuted": { "type": "boolean" },
         "camOff": { "type": "boolean" },
         "handRaisedAt": { "type": "number" },
         "joinedAt": { "type": "number" },
         "lastHeartbeatAt": { "type": "number" },
+        "leftAt": { "type": "number" },
         "accumulatedSeconds": { "type": "number" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -476,6 +477,149 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["fromId", "toId", "type", "payload", "createdAt"]
+    },
+    "StudentAuth": {
+      "title": "StudentAuth",
+      "description": "Anti-impersonation verification credentials, passkey/device public keys, one-time setup digest, and brute-force lockout state per student.",
+      "type": "object",
+      "properties": {
+        "uniqueCode": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^AM-[A-Z0-9]{4,16}$"
+        },
+        "workspaceCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9_-]{6,32}$"
+        },
+        "pinAuthProof": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "rollNoHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "setupCodeHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "activated": {
+          "type": "boolean"
+        },
+        "authMethod": {
+          "type": "string",
+          "enum": ["none", "passkey", "device_key", "password", "hybrid"]
+        },
+        "pinHash": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "webAuthnCredentialId": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "webAuthnPublicKey": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "deviceKeyPublicKey": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "failedAttempts": {
+          "type": "number"
+        },
+        "lockUntil": {
+          "type": "number"
+        },
+        "lastMethodLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uniqueCode",
+        "workspaceCode",
+        "rollNoHash",
+        "setupCodeHash",
+        "activated",
+        "authMethod",
+        "pinHash",
+        "webAuthnCredentialId",
+        "webAuthnPublicKey",
+        "deviceKeyPublicKey",
+        "failedAttempts",
+        "lockUntil",
+        "lastMethodLabel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Single-device active session lock preventing simultaneous logins on multiple devices for both teachers and students.",
+      "type": "object",
+      "properties": {
+        "sessionKey": {
+          "type": "string",
+          "maxLength": 80,
+          "pattern": "^(TCH_[a-f0-9]{64}|STU_AM-[A-Z0-9]{4,16})$"
+        },
+        "accountType": {
+          "type": "string",
+          "enum": ["teacher", "student"]
+        },
+        "workspaceCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "pinAuthProof": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "deviceId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "deviceLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "lastSeenAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "sessionKey",
+        "accountType",
+        "deviceId",
+        "deviceLabel",
+        "active",
+        "lastSeenAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -496,6 +640,18 @@
         "$ref": "#/entities/StudentPass"
       },
       "description": "Single-student portal snapshots keyed by Unique Student ID (AM-XXXXXX)."
+    },
+    "/studentAuth/{uniqueCode}": {
+      "schema": {
+        "$ref": "#/entities/StudentAuth"
+      },
+      "description": "Student verification vault holding one-time setup hashes, passkey/device public keys, password hashes, and brute-force cooldown timers."
+    },
+    "/deviceSessions/{sessionKey}": {
+      "schema": {
+        "$ref": "#/entities/DeviceSession"
+      },
+      "description": "Single-device active session lock per teacher or student ID."
     },
     "/meetings/{meetingId}": {
       "schema": { "$ref": "#/entities/Meeting" },

@@ -58,6 +58,7 @@ import {
 import {
   buildMeetingAttendanceSummary,
   createMeetingPoll,
+  requestParticipantRejoin,
   saveWhiteboardStrokes,
   sendMeetingChat,
   sendWebRtcSignal,
@@ -102,6 +103,7 @@ interface ParticipantItem {
   handRaisedAt: number;
   accumulatedSeconds: number;
   joinedAt?: number;
+  leftAt?: number;
 }
 
 type MediaStatus = 'requesting' | 'ready' | 'audio-only' | 'video-only' | 'denied' | 'unavailable';
@@ -282,10 +284,22 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const wbEraserSizeRef = useRef(wbEraserSize);
   wbEraserSizeRef.current = wbEraserSize;
 
-  // Participant arrival tracking for chime alerts
+  // Participant arrival / leave / rejoin tracking
   const participantsInitializedRef = useRef(false);
-  const seenWaitingIdsRef = useRef<Set<string>>(new Set());
-  const seenAdmittedIdsRef = useRef<Set<string>>(new Set());
+  const prevLobbyStatusByIdRef = useRef<Map<string, LobbyStatus>>(new Map());
+  const accSecondsRef = useRef(0);
+  const exitReasonRef = useRef<'none' | 'left' | 'kicked' | 'ended'>('none');
+  const hadActiveLobbyInSessionRef = useRef(false);
+
+  const [joinState, setJoinState] = useState<'checking' | 'ask-to-rejoin' | 'ready'>(() =>
+    role === 'teacher' ? 'ready' : 'checking'
+  );
+  const [rejoinHistoryNote, setRejoinHistoryNote] = useState<'left' | 'kicked' | 'denied' | null>(null);
+  const [rejoinRequestSending, setRejoinRequestSending] = useState(false);
+  const [dismissedLeftIds, setDismissedLeftIds] = useState<string[]>([]);
+  const [recentLeftNotice, setRecentLeftNotice] = useState<{ name: string; at: number } | null>(
+    null
+  );
 
   const myParticipant = useMemo(
     () => participants.find((p) => p.participantId === participantId),
@@ -295,8 +309,18 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const myLobbyStatus: LobbyStatus =
     role === 'teacher'
       ? 'admitted'
-      : myParticipant?.lobbyStatus ||
-        (meeting.waitingRoomEnabled ? 'waiting' : 'admitted');
+      : joinState !== 'ready'
+        ? 'waiting'
+        : myParticipant?.lobbyStatus ||
+          (meeting.waitingRoomEnabled ? 'waiting' : 'admitted');
+
+  if (
+    role === 'student' &&
+    joinState === 'ready' &&
+    (myLobbyStatus === 'waiting' || myLobbyStatus === 'admitted')
+  ) {
+    hadActiveLobbyInSessionRef.current = true;
+  }
 
   const isAdmitted = myLobbyStatus === 'admitted';
   const canDrawOnBoard = role === 'teacher' || meeting.allowWhiteboardDraw;
@@ -306,6 +330,11 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   admittedParticipantsRefForAudio.current = participants.filter(
     (p) => p.lobbyStatus === 'admitted'
   );
+  const isStudentActiveInRoomRef = useRef(false);
+  isStudentActiveInRoomRef.current =
+    role === 'student' &&
+    joinState === 'ready' &&
+    (myLobbyStatus === 'admitted' || myLobbyStatus === 'waiting');
 
   // Unlock Web Audio on user interaction in the meet room
   useEffect(() => {
@@ -925,6 +954,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   // Register participant & subscribe to meeting state
   useEffect(() => {
+    let active = true;
     void upsertParticipantJoin({
       meetingId: initialMeeting.meetingId,
       participantId,
@@ -935,12 +965,33 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       micMuted,
       camOff,
       pinAuthProof: role === 'teacher' ? pinAuthProof : undefined
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (!active) return;
+        accSecondsRef.current = res.accumulatedSeconds || 0;
+        if (role === 'student' && res.needsAskToJoin) {
+          setRejoinHistoryNote(
+            res.lobbyStatus === 'kicked' || res.lobbyStatus === 'denied'
+              ? res.lobbyStatus
+              : 'left'
+          );
+          setJoinState('ask-to-rejoin');
+        } else {
+          if (res.lobbyStatus === 'waiting' || res.lobbyStatus === 'admitted') {
+            hadActiveLobbyInSessionRef.current = true;
+          }
+          setJoinState('ready');
+        }
+      })
+      .catch(() => {
+        if (active) setJoinState('ready');
+      });
 
     const unsubMeeting = subscribeMeeting(initialMeeting.meetingId, (nextDoc) => {
       if (!nextDoc) return;
       setMeeting(nextDoc);
       if (role === 'student' && nextDoc.status === 'ended') {
+        exitReasonRef.current = 'ended';
         showToast('The teacher has ended this live class.', 'info');
         void onExitRoom();
       }
@@ -950,55 +1001,96 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       const list = rows as unknown as ParticipantItem[];
       setParticipants(list);
 
-      const waitingList = list.filter((p) => p.lobbyStatus === 'waiting');
-      const admittedList = list.filter((p) => p.lobbyStatus === 'admitted');
-
       if (!participantsInitializedRef.current) {
         if (list.length > 0) {
           participantsInitializedRef.current = true;
-          waitingList.forEach((w) => seenWaitingIdsRef.current.add(w.participantId));
-          admittedList.forEach((a) => seenAdmittedIdsRef.current.add(a.participantId));
+          const initMap = new Map<string, LobbyStatus>();
+          list.forEach((item) => initMap.set(item.participantId, item.lobbyStatus));
+          prevLobbyStatusByIdRef.current = initMap;
         }
         return;
       }
 
-      // Detect newly entered waiting-room participants (for teacher admission)
-      const newWaiting: ParticipantItem[] = [];
-      waitingList.forEach((w) => {
-        if (!seenWaitingIdsRef.current.has(w.participantId)) {
-          seenWaitingIdsRef.current.add(w.participantId);
-          if (w.participantId !== participantId) {
-            newWaiting.push(w);
-          }
+      const prevMap = prevLobbyStatusByIdRef.current;
+      const nextMap = new Map<string, LobbyStatus>();
+      const newWaiting: Array<{ participant: ParticipantItem; isRejoin: boolean }> = [];
+      const newAdmitted: Array<{ participant: ParticipantItem; isRejoin: boolean }> = [];
+      const newlyLeft: ParticipantItem[] = [];
+      const reactivatedIds: string[] = [];
+
+      list.forEach((p) => {
+        nextMap.set(p.participantId, p.lobbyStatus);
+        if (p.participantId === participantId) return;
+
+        const prevStatus = prevMap.get(p.participantId);
+        if (p.lobbyStatus === 'waiting' && prevStatus !== 'waiting') {
+          newWaiting.push({
+            participant: p,
+            isRejoin:
+              prevStatus === 'left' ||
+              prevStatus === 'kicked' ||
+              prevStatus === 'denied' ||
+              (p.leftAt || 0) > 0
+          });
+        } else if (p.lobbyStatus === 'admitted' && prevStatus !== 'admitted') {
+          newAdmitted.push({
+            participant: p,
+            isRejoin: prevStatus === 'left' || prevStatus === 'kicked' || (p.leftAt || 0) > 0
+          });
+          reactivatedIds.push(p.participantId);
+        } else if (
+          p.lobbyStatus === 'left' &&
+          (prevStatus === 'admitted' || prevStatus === 'waiting')
+        ) {
+          newlyLeft.push(p);
+          reactivatedIds.push(p.participantId);
         }
       });
 
-      // Detect newly admitted / joined participants
-      const newAdmitted: ParticipantItem[] = [];
-      admittedList.forEach((a) => {
-        if (!seenAdmittedIdsRef.current.has(a.participantId)) {
-          seenAdmittedIdsRef.current.add(a.participantId);
-          if (a.participantId !== participantId) {
-            newAdmitted.push(a);
-          }
-        }
-      });
+      prevLobbyStatusByIdRef.current = nextMap;
+
+      if (reactivatedIds.length > 0) {
+        setDismissedLeftIds((prev) => prev.filter((id) => !reactivatedIds.includes(id)));
+      }
 
       if (newWaiting.length > 0 && role === 'teacher') {
         if (notifSoundEnabledRef.current) {
           playMeetNotificationSound('admit-request', notifVolumeRef.current);
         }
         if (notifToastEnabledRef.current) {
-          const names = newWaiting.map((w) => w.name).join(', ');
-          showToast(`${names} entered waiting room to be admitted.`, 'info');
+          const rejoining = newWaiting.filter((x) => x.isRejoin).map((x) => x.participant.name);
+          const fresh = newWaiting.filter((x) => !x.isRejoin).map((x) => x.participant.name);
+          if (rejoining.length > 0) {
+            showToast(`${rejoining.join(', ')} is asking to rejoin the meeting.`, 'info');
+          }
+          if (fresh.length > 0) {
+            showToast(`${fresh.join(', ')} entered waiting room to be admitted.`, 'info');
+          }
         }
       } else if (newAdmitted.length > 0) {
         if (notifSoundEnabledRef.current) {
           playMeetNotificationSound('participant-joined', notifVolumeRef.current);
         }
         if (notifToastEnabledRef.current) {
-          const names = newAdmitted.map((a) => a.name).join(', ');
-          showToast(`${names} joined the live class.`, 'success');
+          const rejoined = newAdmitted.filter((x) => x.isRejoin).map((x) => x.participant.name);
+          const fresh = newAdmitted.filter((x) => !x.isRejoin).map((x) => x.participant.name);
+          if (rejoined.length > 0) {
+            showToast(`${rejoined.join(', ')} rejoined the meeting.`, 'success');
+          }
+          if (fresh.length > 0) {
+            showToast(`${fresh.join(', ')} joined the live class.`, 'success');
+          }
+        }
+      }
+
+      if (newlyLeft.length > 0) {
+        const names = newlyLeft.map((l) => l.name).join(', ');
+        setRecentLeftNotice({ name: names, at: Date.now() });
+        if (notifToastEnabledRef.current) {
+          showToast(
+            `${names} ${newlyLeft.length > 1 ? 'have' : 'has'} left the meeting.`,
+            'info'
+          );
         }
       }
     });
@@ -1009,6 +1101,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     const unsubWb = subscribeWhiteboard(initialMeeting.meetingId, setStrokes);
 
     return () => {
+      active = false;
       unsubMeeting();
       unsubParticipants();
       unsubChat();
@@ -1019,17 +1112,55 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialMeeting.meetingId]);
 
-  const roomJoinedAtRef = useRef<number>(Date.now());
-
-  // React to teacher mute-all counter or kick
+  // Mark student as left if tab closes or component unmounts unexpectedly
   useEffect(() => {
     if (role !== 'student') return;
-    const isFreshJoin = Date.now() - roomJoinedAtRef.current < 4000;
-    if (!isFreshJoin && (meeting.kickedCodes.includes(participantId) || myLobbyStatus === 'kicked' || myLobbyStatus === 'denied')) {
-      showToast('You were removed from this live classroom.', 'error');
+    const markLeftOnUnload = () => {
+      if (isStudentActiveInRoomRef.current && exitReasonRef.current === 'none') {
+        exitReasonRef.current = 'left';
+        void updateParticipantState(initialMeeting.meetingId, participantId, {
+          lobbyStatus: 'left',
+          camOff: true,
+          micMuted: true,
+          handRaisedAt: 0,
+          leftAt: Date.now()
+        }).catch(() => {});
+      }
+    };
+    window.addEventListener('pagehide', markLeftOnUnload);
+    return () => {
+      window.removeEventListener('pagehide', markLeftOnUnload);
+      markLeftOnUnload();
+    };
+  }, [initialMeeting.meetingId, participantId, role]);
+
+  // Auto-hide recent leave banner after 12 seconds
+  useEffect(() => {
+    if (!recentLeftNotice) return;
+    const timer = window.setTimeout(() => {
+      setRecentLeftNotice((cur) => (cur?.at === recentLeftNotice.at ? null : cur));
+    }, 12000);
+    return () => window.clearTimeout(timer);
+  }, [recentLeftNotice]);
+
+  // React to teacher kick or deny (only once student has entered/requested join in this session)
+  useEffect(() => {
+    if (role !== 'student' || joinState !== 'ready' || !hadActiveLobbyInSessionRef.current) return;
+    if (
+      meeting.kickedCodes.includes(participantId) ||
+      myLobbyStatus === 'kicked' ||
+      myLobbyStatus === 'denied'
+    ) {
+      exitReasonRef.current = 'kicked';
+      showToast(
+        myLobbyStatus === 'denied'
+          ? 'Your request to join was declined by the teacher.'
+          : 'You were removed from this live classroom.',
+        'error'
+      );
       void onExitRoom();
     }
-  }, [role, meeting.kickedCodes, myLobbyStatus, participantId, onExitRoom, showToast]);
+  }, [role, joinState, meeting.kickedCodes, myLobbyStatus, participantId, onExitRoom, showToast]);
 
   const prevMuteCounterRef = useRef(initialMeeting.muteAllCounter);
   useEffect(() => {
@@ -1050,7 +1181,6 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   }, [meeting.muteAllCounter, meeting.meetingId, participantId, role, showToast]);
 
   // Heartbeat every 10s for accurate live attendance duration
-  const accSecondsRef = useRef(0);
   useEffect(() => {
     if (!isAdmitted) return;
     const timer = setInterval(() => {
@@ -1514,23 +1644,59 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }
   };
 
+  const handleAskToRejoin = async () => {
+    if (rejoinRequestSending) return;
+    setRejoinRequestSending(true);
+    try {
+      await requestParticipantRejoin({
+        meetingId: meeting.meetingId,
+        participantId,
+        name: participantName,
+        rollNo: participantRollNo,
+        micMuted,
+        camOff
+      });
+      hadActiveLobbyInSessionRef.current = true;
+      setJoinState('ready');
+      showToast('Rejoin request sent to your teacher.', 'info');
+    } catch {
+      showToast('Could not send rejoin request. Room may be locked or ended.', 'error');
+    } finally {
+      setRejoinRequestSending(false);
+    }
+  };
+
   const handleLeaveOrEnd = async () => {
     if (isScreenSharingRef.current) {
       stopScreenShare();
     }
     if (role === 'teacher') {
+      exitReasonRef.current = 'ended';
       const summary = await buildMeetingAttendanceSummary({
         meeting: { ...meeting, endedAt: Date.now() },
         enrolledStudents
       }).catch(() => []);
       await onExitRoom(summary);
     } else {
+      exitReasonRef.current = 'left';
+      if (isStudentActiveInRoomRef.current) {
+        await updateParticipantState(meeting.meetingId, participantId, {
+          lobbyStatus: 'left',
+          camOff: true,
+          micMuted: true,
+          handRaisedAt: 0,
+          leftAt: Date.now()
+        }).catch(() => {});
+      }
       await onExitRoom();
     }
   };
 
   const waitingStudents = participants.filter((p) => p.lobbyStatus === 'waiting');
   const admittedParticipants = participants.filter((p) => p.lobbyStatus === 'admitted');
+  const leftParticipants = participants
+    .filter((p) => p.lobbyStatus === 'left')
+    .sort((a, b) => (b.leftAt || 0) - (a.leftAt || 0));
 
   // Compute CSS Grid order so pinned/presenting tile is 1st, active speaker rises to front, followed by recent speakers & raised hands
   const getTileOrder = useCallback(
@@ -1580,6 +1746,60 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   );
 
   if (!isAdmitted) {
+    if (joinState === 'checking') {
+      return (
+        <div className="fixed inset-0 bg-slate-950 text-white z-50 flex items-center justify-center p-6">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-8 text-center space-y-4 shadow-2xl">
+            <div className="w-16 h-16 mx-auto rounded-2xl bg-indigo-500/20 border border-indigo-400/30 flex items-center justify-center">
+              <ShieldCheck className="w-8 h-8 text-indigo-400 animate-pulse" />
+            </div>
+            <h2 className="text-xl font-extrabold">{meeting.title}</h2>
+            <p className="text-xs text-slate-400">Connecting to live classroom...</p>
+          </div>
+        </div>
+      );
+    }
+
+    if (joinState === 'ask-to-rejoin') {
+      return (
+        <div className="fixed inset-0 bg-slate-950 text-white z-50 flex items-center justify-center p-6">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-8 text-center space-y-5 shadow-2xl">
+            <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center">
+              <Users className="w-8 h-8 text-amber-400" />
+            </div>
+            <div className="space-y-2">
+              <span className="inline-block px-2.5 py-0.5 rounded-full bg-slate-800 text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                Re-entering Classroom
+              </span>
+              <h2 className="text-xl font-extrabold">{meeting.title}</h2>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                {rejoinHistoryNote === 'kicked' || rejoinHistoryNote === 'denied'
+                  ? `You were previously removed or declined from this session. Ask ${meeting.hostName} to join again.`
+                  : `You left this meeting earlier. Ask ${meeting.hostName} to let you join again.`}
+              </p>
+            </div>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={rejoinRequestSending}
+                onClick={() => void handleAskToRejoin()}
+                className="w-full sm:w-auto px-6 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-extrabold rounded-full shadow-lg transition"
+              >
+                {rejoinRequestSending ? 'Sending Request...' : 'Ask to Join Again'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void onExitRoom()}
+                className="w-full sm:w-auto px-5 py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold rounded-full transition"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="fixed inset-0 bg-slate-950 text-white z-50 flex items-center justify-center p-6">
         <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-md w-full p-8 text-center space-y-5 shadow-2xl">
@@ -1589,14 +1809,15 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           <div className="space-y-2">
             <h2 className="text-xl font-extrabold">{meeting.title}</h2>
             <p className="text-xs text-slate-400">
-              You are in the classroom waiting room. Please wait for your teacher ({meeting.hostName})
-              to admit you.
+              {rejoinHistoryNote
+                ? `Asking to join again. Please wait for your teacher (${meeting.hostName}) to admit you back in.`
+                : `You are in the classroom waiting room. Please wait for your teacher (${meeting.hostName}) to admit you.`}
             </p>
           </div>
           <button
             type="button"
-            onClick={() => void onExitRoom()}
-            className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-xs font-bold rounded-xl transition"
+            onClick={() => void handleLeaveOrEnd()}
+            className="px-5 py-2.5 bg-slate-800 hover:bg-slate-700 text-xs font-bold rounded-full transition"
           >
             Leave Waiting Room
           </button>
@@ -1716,13 +1937,28 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               <span className="flex items-center space-x-2 truncate">
                 <Users className="w-4 h-4 text-amber-400 shrink-0" />
                 <span className="truncate">
-                  {waitingStudents.length} student{waitingStudents.length > 1 ? 's' : ''} waiting to join
+                  {waitingStudents.length} student{waitingStudents.length > 1 ? 's' : ''} asking to join
                 </span>
               </span>
               <span className="px-2.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-extrabold shrink-0">
                 Review
               </span>
             </button>
+          )}
+          {recentLeftNotice && (
+            <div className="px-3.5 py-2 rounded-2xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs font-semibold flex items-center justify-between gap-2 shrink-0">
+              <span className="truncate">
+                {recentLeftNotice.name} has left the meeting.
+              </span>
+              <button
+                type="button"
+                onClick={() => setRecentLeftNotice(null)}
+                className="p-0.5 rounded-full text-rose-300 hover:text-white hover:bg-rose-500/20 shrink-0"
+                aria-label="Dismiss leave notice"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           )}
           {(mediaStatus === 'denied' || mediaStatus === 'unavailable' || mediaErrorMsg) && (
             <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/15 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2006,6 +2242,33 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     />
                   );
                 })}
+
+              {/* Left participants (frozen image + explicit "Left the meeting" badge) */}
+              {leftParticipants
+                .filter(
+                  (p) =>
+                    p.participantId !== participantId &&
+                    !dismissedLeftIds.includes(p.participantId)
+                )
+                .map((p) => (
+                  <RemoteParticipantTile
+                    key={`${p.participantId}_left`}
+                    participant={p}
+                    stream={undefined}
+                    isPresentingScreen={false}
+                    speakerDeviceId={selectedSpeakerId}
+                    isPinned={false}
+                    isSpeaking={false}
+                    hasLeft
+                    gridOrder={90}
+                    onPin={() => {}}
+                    onDismissLeft={() =>
+                      setDismissedLeftIds((prev) =>
+                        prev.includes(p.participantId) ? prev : [...prev, p.participantId]
+                      )
+                    }
+                  />
+                ))}
             </div>
           )}
 
@@ -2393,30 +2656,45 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               </div>
             )}
 
-            {/* People & Waiting Room */}
+            {/* People, Waiting Room & Left Meeting */}
             {sidePanel === 'people' && (
-              <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
+              <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
                 {role === 'teacher' && waitingStudents.length > 0 && (
                   <div className="space-y-2">
                     <p className="text-[11px] font-bold text-amber-400 uppercase flex items-center space-x-1.5">
                       <Volume2 className="w-3.5 h-3.5" />
-                      <span>Waiting Room ({waitingStudents.length})</span>
+                      <span>Asking to Join ({waitingStudents.length})</span>
                     </p>
                     {waitingStudents.map((w) => (
                       <div
                         key={w.participantId}
                         className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-2"
                       >
-                        <span className="font-semibold truncate">{w.name}</span>
+                        <div className="min-w-0">
+                          <span className="font-semibold truncate block">{w.name}</span>
+                          {(w.accumulatedSeconds || 0) > 0 && (
+                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[9px] font-bold">
+                              Rejoining
+                            </span>
+                          )}
+                        </div>
                         <div className="flex items-center space-x-1 shrink-0">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              if (meeting.kickedCodes.includes(w.participantId)) {
+                                void updateMeetingControls(meeting.meetingId, pinAuthProof, {
+                                  kickedCodes: meeting.kickedCodes.filter(
+                                    (c) => c !== w.participantId
+                                  )
+                                });
+                              }
                               void updateParticipantState(meeting.meetingId, w.participantId, {
                                 lobbyStatus: 'admitted',
+                                leftAt: 0,
                                 pinAuthProof
-                              })
-                            }
+                              });
+                            }}
                             className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
                             title="Admit"
                           >
@@ -2442,6 +2720,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 )}
 
                 <div className="space-y-1.5">
+                  <p className="text-[11px] font-bold text-slate-400 uppercase">
+                    In Meeting ({admittedParticipants.length})
+                  </p>
                   {admittedParticipants.map((p) => (
                     <div
                       key={p.participantId}
@@ -2459,14 +2740,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                         <button
                           type="button"
                           onClick={() => {
-                            const nextKicked = Array.from(
-                              new Set([...meeting.kickedCodes, p.participantId])
-                            );
-                            void updateMeetingControls(meeting.meetingId, pinAuthProof, {
-                              kickedCodes: nextKicked
-                            });
                             void updateParticipantState(meeting.meetingId, p.participantId, {
                               lobbyStatus: 'kicked',
+                              leftAt: Date.now(),
                               pinAuthProof
                             });
                           }}
@@ -2478,6 +2754,36 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     </div>
                   ))}
                 </div>
+
+                {leftParticipants.length > 0 && (
+                  <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                    <p className="text-[11px] font-bold text-rose-400 uppercase">
+                      Left Meeting ({leftParticipants.length})
+                    </p>
+                    {leftParticipants.map((p) => (
+                      <div
+                        key={p.participantId}
+                        className="p-2.5 rounded-xl bg-rose-950/25 border border-rose-500/20 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-200 truncate">{p.name}</p>
+                          <p className="text-[10px] text-rose-300/80">
+                            Left the meeting
+                            {p.leftAt
+                              ? ` · ${new Date(p.leftAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit'
+                                })}`
+                              : ''}
+                          </p>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300 text-[10px] font-bold shrink-0">
+                          Left
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -2785,8 +3091,10 @@ const RemoteParticipantTile: React.FC<{
   speakerDeviceId?: string;
   isPinned?: boolean;
   isSpeaking?: boolean;
+  hasLeft?: boolean;
   gridOrder?: number;
   onPin: () => void;
+  onDismissLeft?: () => void;
 }> = ({
   participant,
   stream,
@@ -2794,8 +3102,10 @@ const RemoteParticipantTile: React.FC<{
   speakerDeviceId = '',
   isPinned = false,
   isSpeaking = false,
+  hasLeft = false,
   gridOrder = 40,
-  onPin
+  onPin,
+  onDismissLeft
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const lastFrameRef = useRef<string | null>(null);
@@ -2821,14 +3131,14 @@ const RemoteParticipantTile: React.FC<{
 
   useEffect(() => {
     const el = videoRef.current;
-    if (el && stream && !participant.camOff) {
+    if (!hasLeft && el && stream && !participant.camOff) {
       setFrozenDataUrl(null);
       if (el.srcObject !== stream) {
         el.srcObject = stream;
       }
       void el.play().catch(() => {});
 
-      // Keep recent frame buffered in case camera stops or connection drops abruptly
+      // Keep recent frame buffered in case camera stops or participant leaves
       const snapInterval = window.setInterval(() => {
         captureSnapshot();
       }, 1500);
@@ -2839,7 +3149,7 @@ const RemoteParticipantTile: React.FC<{
     if (snap) {
       setFrozenDataUrl(snap);
     }
-  }, [captureSnapshot, participant.camOff, stream]);
+  }, [captureSnapshot, hasLeft, participant.camOff, stream]);
 
   useEffect(() => {
     const el = videoRef.current as (HTMLVideoElement & {
@@ -2850,9 +3160,9 @@ const RemoteParticipantTile: React.FC<{
     }
   }, [speakerDeviceId, stream]);
 
-  const showLiveVideo = Boolean(stream && !participant.camOff);
+  const showLiveVideo = !hasLeft && Boolean(stream && !participant.camOff);
   const showFrozen = !showLiveVideo && Boolean(frozenDataUrl);
-  const isSpotlight = isPresentingScreen || isPinned;
+  const isSpotlight = !hasLeft && (isPresentingScreen || isPinned);
 
   return (
     <div
@@ -2861,9 +3171,11 @@ const RemoteParticipantTile: React.FC<{
         isSpotlight
           ? 'col-span-full order-first h-[230px] sm:h-[360px] lg:h-[420px] bg-slate-950 border-indigo-500/70 shadow-xl'
           : `h-32 max-h-32 bg-slate-950 ${
-              isSpeaking
-                ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-500/20'
-                : 'border-slate-800'
+              hasLeft
+                ? 'border-rose-500/40 opacity-80'
+                : isSpeaking
+                  ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-lg shadow-emerald-500/20'
+                  : 'border-slate-800'
             }`
       }`}
     >
@@ -2874,50 +3186,78 @@ const RemoteParticipantTile: React.FC<{
         className={`w-full h-full object-contain ${showLiveVideo ? '' : 'hidden'}`}
       />
       {showFrozen ? (
-        <img src={frozenDataUrl!} className="w-full h-full object-contain" alt="Frozen Frame" />
+        <img
+          src={frozenDataUrl!}
+          className={`w-full h-full object-contain ${hasLeft ? 'grayscale-[40%] opacity-80' : ''}`}
+          alt="Frozen Frame"
+        />
       ) : (
         !showLiveVideo && (
           <div
             className={`w-11 h-11 rounded-full flex items-center justify-center font-extrabold text-base ${
-              isSpeaking
-                ? 'bg-emerald-500/25 text-emerald-300 ring-2 ring-emerald-400'
-                : 'bg-slate-800 text-slate-300'
+              hasLeft
+                ? 'bg-rose-950/60 text-rose-300 border border-rose-500/30'
+                : isSpeaking
+                  ? 'bg-emerald-500/25 text-emerald-300 ring-2 ring-emerald-400'
+                  : 'bg-slate-800 text-slate-300'
             }`}
           >
             {(participant.name || 'U').charAt(0).toUpperCase()}
           </div>
         )
       )}
-      {isPresentingScreen && (
+      {hasLeft && (
+        <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-rose-600/90 text-white text-[10px] font-extrabold shadow">
+          Left meeting
+        </div>
+      )}
+      {isPresentingScreen && !hasLeft && (
         <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-indigo-600/90 text-white text-[10px] font-bold flex items-center space-x-1 shadow">
           <MonitorUp className="w-3 h-3" />
           <span className="truncate max-w-[140px]">{participant.name} presenting</span>
         </div>
       )}
-      {participant.handRaisedAt > 0 && !isPresentingScreen && (
+      {participant.handRaisedAt > 0 && !isPresentingScreen && !hasLeft && (
         <div className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-extrabold flex items-center space-x-1 shadow">
           <span>✋</span>
           <span className="hidden sm:inline">Hand</span>
         </div>
       )}
-      <button
-        type="button"
-        onClick={onPin}
-        className="absolute top-2 right-2 p-1.5 rounded-full bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
-        title={isPinned ? 'Unpin' : 'Pin to Spotlight'}
-      >
-        <Pin className={`w-3 h-3 ${isPinned ? 'text-indigo-400 rotate-45' : ''}`} />
-      </button>
+      {hasLeft ? (
+        onDismissLeft && (
+          <button
+            type="button"
+            onClick={onDismissLeft}
+            className="absolute top-2 right-2 p-1.5 rounded-full bg-slate-950/75 hover:bg-rose-600 text-white transition shadow"
+            title="Dismiss"
+            aria-label={`Dismiss ${participant.name}`}
+          >
+            <X className="w-3 h-3" />
+          </button>
+        )
+      ) : (
+        <button
+          type="button"
+          onClick={onPin}
+          className="absolute top-2 right-2 p-1.5 rounded-full bg-slate-950/70 hover:bg-indigo-600 text-white transition shadow"
+          title={isPinned ? 'Unpin' : 'Pin to Spotlight'}
+        >
+          <Pin className={`w-3 h-3 ${isPinned ? 'text-indigo-400 rotate-45' : ''}`} />
+        </button>
+      )}
       <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between pointer-events-none">
         <div className="px-2 py-0.5 rounded-full bg-slate-950/80 backdrop-blur-sm text-[10px] sm:text-[11px] font-semibold flex items-center space-x-1 max-w-full truncate">
-          {isSpeaking && (
+          {isSpeaking && !hasLeft && (
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
           )}
           <span className="truncate">
             {participant.name}
             {participant.role === 'teacher' ? ' · Host' : ''}
+            {hasLeft ? ' (Left)' : ''}
           </span>
-          {participant.micMuted && <MicOff className="w-3 h-3 text-rose-400 shrink-0" />}
+          {participant.micMuted && !hasLeft && (
+            <MicOff className="w-3 h-3 text-rose-400 shrink-0" />
+          )}
         </div>
       </div>
     </div>
