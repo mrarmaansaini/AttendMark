@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRightCircle,
   Briefcase,
+  CheckCircle2,
   Cloud,
   FileUp,
   GraduationCap,
   KeyRound,
   LogIn,
+  Mail,
   UserCheck
 } from 'lucide-react';
 import { AttendMarkDb, SavedTeacherAccount, StudentPassPayload, ToastType } from '../types/attendmark';
@@ -30,6 +33,7 @@ interface AuthPortalProps {
     pin: string;
     workspaceCode?: string;
   }) => Promise<string | null>;
+  onSendPasswordReset: (email: string) => Promise<string | null>;
   onStudentLogin: (code: string) => Promise<string | null>;
   onDbUpdatedFromImport: (nextDb: AttendMarkDb) => void;
   showToast: (message: string, type?: ToastType) => void;
@@ -41,6 +45,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   savedAccounts,
   onTeacherSignIn,
   onTeacherRegister,
+  onSendPasswordReset,
   onStudentLogin,
   onDbUpdatedFromImport,
   showToast
@@ -65,6 +70,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [regPin, setRegPin] = useState('');
   const [onboardError, setOnboardError] = useState('');
   const [registerBusy, setRegisterBusy] = useState(false);
+
+  // Teacher password reset email state (login screen only)
+  const [showResetPass, setShowResetPass] = useState(false);
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetError, setResetError] = useState('');
+  const [resetSentMsg, setResetSentMsg] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
 
   // Student login state
   const [studentCode, setStudentCode] = useState('');
@@ -143,6 +155,36 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       }
     } finally {
       setRegisterBusy(false);
+    }
+  };
+
+  const openResetPassView = () => {
+    const clean = normalizeTeacherEmail(loginEmail);
+    const localAcc = savedAccounts.find(
+      (a) => a.key === clean || normalizeTeacherEmail(a.profile.email) === clean
+    );
+    setResetEmail(loginEmail.trim() || localAcc?.profile.email || '');
+    setResetError('');
+    setResetSentMsg('');
+    setShowResetPass(true);
+  };
+
+  const handleResetPassSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetError('');
+    setResetSentMsg('');
+    setResetBusy(true);
+    try {
+      const err = await onSendPasswordReset(resetEmail);
+      if (err) {
+        setResetError(err);
+      } else {
+        setResetSentMsg(
+          `If an account is registered for ${normalizeTeacherEmail(resetEmail)}, a password reset link has been sent. Open the link in your email to set a new password, then sign in here.`
+        );
+      }
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -348,6 +390,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     onClick={() => {
                       setTeacherSubMode('signin');
                       setTeacherError('');
+                      setShowResetPass(false);
                     }}
                     className={`py-2 px-3 rounded-lg text-xs font-bold transition whitespace-nowrap ${
                       teacherSubMode === 'signin'
@@ -362,6 +405,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     onClick={() => {
                       setTeacherSubMode('register');
                       setOnboardError('');
+                      setShowResetPass(false);
                     }}
                     className={`py-2 px-3 rounded-lg text-xs font-bold transition whitespace-nowrap ${
                       teacherSubMode === 'register'
@@ -374,6 +418,85 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 </div>
 
                 {teacherSubMode === 'signin' ? (
+                  showResetPass ? (
+                    <div className="space-y-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-bold text-slate-900">
+                            Reset Password via Email Link
+                          </h4>
+                          <p className="text-[11px] text-slate-500">
+                            Only the owner of the registered email inbox can reset the password.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowResetPass(false);
+                            setResetError('');
+                          }}
+                          className="text-xs font-semibold text-indigo-600 hover:underline flex items-center space-x-1 shrink-0"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          <span>Back to Sign In</span>
+                        </button>
+                      </div>
+
+                      <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-100 text-[11px] text-indigo-900 flex items-start space-x-2">
+                        <Mail className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                        <span>
+                          Enter your registered Teacher Email ID. A secure reset link will be sent
+                          directly to that email inbox. Public password changes are disabled.
+                        </span>
+                      </div>
+
+                      <form onSubmit={handleResetPassSubmit} className="space-y-3">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-600 mb-1">
+                            Registered Teacher Email ID *
+                          </label>
+                          <input
+                            type="email"
+                            required
+                            value={resetEmail}
+                            onChange={(e) => {
+                              setResetEmail(e.target.value);
+                              setResetError('');
+                            }}
+                            placeholder="e.g. teacher@school.edu"
+                            autoComplete="email"
+                            className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                          />
+                        </div>
+
+                        {resetError && (
+                          <p className="text-xs font-semibold text-rose-600 leading-relaxed">
+                            {resetError}
+                          </p>
+                        )}
+
+                        {resetSentMsg && (
+                          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800 flex items-start space-x-2 leading-relaxed">
+                            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                            <span>{resetSentMsg}</span>
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={resetBusy}
+                          className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition flex items-center justify-center space-x-1.5 whitespace-nowrap"
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>
+                            {resetBusy
+                              ? 'Sending Reset Link...'
+                              : 'Send Reset Link to Registered Email'}
+                          </span>
+                        </button>
+                      </form>
+                    </div>
+                  ) : (
                   <div className="space-y-3">
                     {savedAccounts.length > 0 && (
                       <div className="space-y-1.5">
@@ -426,24 +549,32 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         />
                       </div>
 
-                      {(!matchedLocalAccount || Boolean(matchedLocalAccount.profile.teacherPin)) && (
-                        <div>
-                          <label className="block text-xs font-semibold text-slate-600 mb-1">
-                            Teacher PIN {matchedLocalAccount ? '*' : '(if set on your workspace)'}
-                          </label>
-                          <input
-                            type="password"
-                            required={Boolean(matchedLocalAccount?.profile.teacherPin)}
-                            value={loginPin}
-                            onChange={(e) => setLoginPin(e.target.value)}
-                            placeholder="Enter your 4-6 digit PIN"
-                            autoComplete="off"
-                            className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-mono tracking-widest focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
-                          />
-                        </div>
-                      )}
-
                       <div>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-semibold text-slate-600">
+                            Teacher Password / PIN{' '}
+                            {matchedLocalAccount ? '*' : '(if set on your workspace)'}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={openResetPassView}
+                            className="text-[11px] font-semibold text-indigo-600 hover:underline"
+                          >
+                            Forgot Password? Send Reset Link
+                          </button>
+                        </div>
+                        <input
+                          type="password"
+                          required={Boolean(matchedLocalAccount?.profile.teacherPin)}
+                          value={loginPin}
+                          onChange={(e) => setLoginPin(e.target.value)}
+                          placeholder="Enter your password or PIN"
+                          autoComplete="current-password"
+                          className="w-full px-3.5 py-2.5 border border-slate-200 rounded-xl text-sm font-mono tracking-widest focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2">
                         <button
                           type="button"
                           onClick={() => setShowWorkspaceInput((v) => !v)}
@@ -456,16 +587,17 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                               : 'Have a Workspace Sync Code? (Optional)'}
                           </span>
                         </button>
-                        {showWorkspaceInput && (
-                          <input
-                            type="text"
-                            value={loginWorkspaceCode}
-                            onChange={(e) => setLoginWorkspaceCode(e.target.value)}
-                            placeholder="e.g. AMW-7K92XP"
-                            className="mt-1.5 w-full px-3.5 py-2 border border-slate-200 rounded-xl text-xs font-mono font-bold uppercase tracking-wider focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
-                          />
-                        )}
                       </div>
+
+                      {showWorkspaceInput && (
+                        <input
+                          type="text"
+                          value={loginWorkspaceCode}
+                          onChange={(e) => setLoginWorkspaceCode(e.target.value)}
+                          placeholder="e.g. AMW-7K92XP"
+                          className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-xs font-mono font-bold uppercase tracking-wider focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
+                        />
+                      )}
 
                       {teacherError && (
                         <p className="text-xs font-semibold text-rose-600">{teacherError}</p>
@@ -485,6 +617,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       </button>
                     </form>
                   </div>
+                  )
                 ) : (
                   <div className="space-y-3">
                     <p className="text-xs text-slate-600 leading-relaxed">
@@ -534,15 +667,16 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-600 mb-1">
-                          Teacher Passcode / PIN * (Min 4 characters)
+                          Teacher Password / PIN * (Min 6 characters)
                         </label>
                         <input
                           type="password"
                           required
-                          minLength={4}
+                          minLength={6}
                           value={regPin}
                           onChange={(e) => setRegPin(e.target.value)}
-                          placeholder="Protects your cloud workspace across devices"
+                          placeholder="Protects your cloud workspace & email reset"
+                          autoComplete="new-password"
                           className="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm font-mono focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 focus:outline-none"
                         />
                       </div>

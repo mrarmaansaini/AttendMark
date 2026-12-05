@@ -4,7 +4,7 @@
 
 1. No collection permits `list` enumeration (`allow list: if false` on `workspaces`, `teacherIndex`, and `studentPasses`).
 2. `workspaces/{workspaceId}` requires `workspaceCode == workspaceId`, valid 64-char SHA-256 `emailHash`, bounded arrays (`classes <= 50`, `students <= 500`, `exams <= 200`, `marks <= 2000`, `notices <= 200`), immutable `createdAt`, and server timestamp `request.time` for `createdAt`/`updatedAt`.
-3. Mutations (`update`) to a PIN-protected `workspaces/{workspaceId}` or `teacherIndex/{emailHash}` require `incoming().pinAuthProof == existing().pinHash`. Deletion is blocked whenever `hasPin == true` unless first cleared via an authenticated PIN-verified update.
+3. Mutations (`update`) to a PIN-protected `workspaces/{workspaceId}` or `teacherIndex/{emailHash}` require `incoming().pinAuthProof == existing().pinHash` or a verified Firebase Auth email owner (`request.auth.token.email_verified == true` matching `teacherEmail`). Deletion is blocked whenever `hasPin == true` unless authorized by the verified workspace email owner.
 4. `teacherIndex/{emailHash}` never stores raw email or phone PII, requires `emailHash` to match the 64-char lowercase hex SHA-256 path ID, and requires the linked `/workspaces/$(workspaceCode)` document to exist (`existsAfter`).
 5. `studentPasses/{uniqueCode}` enforces `uniqueCode == path`, `^AM-[A-Z0-9]+$` format, bounded lists (`<= 200`), server timestamp `updatedAt == request.time`, and Master Gate verification against the parent `/workspaces/$(workspaceCode)` document (`getAfter` PIN proof check).
 

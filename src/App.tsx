@@ -24,7 +24,9 @@ import {
   deleteCloudWorkspace,
   fetchStudentPassFromCloud,
   formatCloudErrorMessage,
-  registerCloudWorkspace
+  registerCloudWorkspace,
+  sendTeacherPasswordResetLink,
+  signOutFirebaseAuth
 } from './utils/cloudSync';
 import {
   buildStudentPortalContext,
@@ -102,13 +104,16 @@ export function App() {
         (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
       );
 
-      // If Workspace Code explicitly given or not cached locally -> connect directly from Firestore
-      if (workspaceCode || !matchedLocal) {
+      const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false;
+
+      // Always verify against Firebase Auth / Cloud Firestore first when online (or when workspaceCode provided)
+      // so email-reset passwords and cross-device edits take effect immediately even on cached devices.
+      if (isOnline || workspaceCode) {
         try {
           const remoteDb = await connectCloudWorkspace({
             email: cleanEmail,
             pin,
-            workspaceCode
+            workspaceCode: workspaceCode || undefined
           });
           setDb(remoteDb);
           setSessionState({
@@ -122,17 +127,24 @@ export function App() {
           );
           return null;
         } catch (err) {
-          if (!matchedLocal) {
-            return formatCloudErrorMessage(err);
+          const msg = formatCloudErrorMessage(err);
+          const isAuthFailure =
+            msg.includes('Incorrect Teacher Email or Password') ||
+            msg.includes('Too many failed login attempts') ||
+            msg.includes('does not match this Workspace Sync Code') ||
+            msg.includes('Invalid Workspace Sync Code') ||
+            msg.includes('disabled');
+          if (isAuthFailure || !matchedLocal) {
+            return msg;
           }
-          // Fall through to local offline cache check if cloud unreachable
+          // Fall through to local offline cache check only if cloud is unreachable or account is local-only
         }
       }
 
       if (matchedLocal) {
         const expectedPin = (matchedLocal.profile.teacherPin || '').trim();
         if (expectedPin && pin.trim() !== expectedPin) {
-          return 'Incorrect Teacher PIN. Please try again.';
+          return 'Incorrect Teacher Password / PIN. Please try again.';
         }
         const integrityDb = ensureDbIntegrity(matchedLocal.data).db;
         setDb(integrityDb);
@@ -168,8 +180,8 @@ export function App() {
       if (!isValidTeacherEmail(cleanEmail)) {
         return 'Please enter a valid Teacher Email ID (must contain @).';
       }
-      if (cleanPin.length < 4) {
-        return 'Please choose a Teacher PIN of at least 4 characters to protect your cloud workspace.';
+      if (cleanPin.length < 6) {
+        return 'Please choose a Password / PIN of at least 6 characters for secure account & email reset support.';
       }
       const existing = savedAccounts.find(
         (a) => a.key === cleanEmail || normalizeTeacherEmail(a.profile.email) === cleanEmail
@@ -220,6 +232,26 @@ export function App() {
       }
     },
     [savedAccounts, showToast]
+  );
+
+  const handleSendPasswordResetLink = useCallback(
+    async (email: string): Promise<string | null> => {
+      const cleanEmail = normalizeTeacherEmail(email);
+      if (!isValidTeacherEmail(cleanEmail)) {
+        return 'Please enter a valid registered Teacher Email ID.';
+      }
+      try {
+        await sendTeacherPasswordResetLink(cleanEmail);
+        showToast(
+          'If an account exists for that email, a password reset link has been sent to your inbox.',
+          'success'
+        );
+        return null;
+      } catch (err) {
+        return formatCloudErrorMessage(err);
+      }
+    },
+    [showToast]
   );
 
   const handleStudentLogin = useCallback(
@@ -312,6 +344,7 @@ export function App() {
 
   const handleLogout = useCallback(() => {
     const wasStudent = session?.role === 'student';
+    void signOutFirebaseAuth();
     setSessionState(null);
     setAuthInitialMode(wasStudent ? 'student' : 'teacher');
     showToast('Logged out to portal switcher.', 'info');
@@ -359,6 +392,7 @@ export function App() {
             savedAccounts={savedAccounts}
             onTeacherSignIn={handleTeacherSignIn}
             onTeacherRegister={handleTeacherRegister}
+            onSendPasswordReset={handleSendPasswordResetLink}
             onStudentLogin={handleStudentLogin}
             onDbUpdatedFromImport={handleDbUpdatedFromImport}
             showToast={showToast}

@@ -19,6 +19,7 @@ import {
   isValidTeacherEmail,
   normalizeTeacherEmail
 } from '../../utils/attendmarkHelpers';
+import { updateTeacherAuthPassword } from '../../utils/cloudSync';
 import {
   ensureDbIntegrity,
   getTeacherAccountKey,
@@ -100,14 +101,15 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
 
   const handleSavePin = async () => {
     const clean = pinInput.trim();
-    if (clean.length < 4) {
-      showToast('Please enter a PIN of at least 4 characters', 'error');
+    if (clean.length < 6) {
+      showToast('Please enter a Password / PIN of at least 6 characters', 'error');
       return;
     }
     const prevHash = await hashTeacherPin(db.profile.email, db.profile.teacherPin);
+    await updateTeacherAuthPassword(clean);
     onUpdateProfile({ ...db.profile, teacherPin: clean }, prevHash);
     setPinInput('');
-    showToast('Teacher Mode PIN updated!', 'success');
+    showToast('Teacher Mode Password / PIN updated!', 'success');
   };
 
   const handleClearPin = async () => {
@@ -289,7 +291,7 @@ export const TeacherProfileTab: React.FC<TeacherProfileTabProps> = ({
                   type="password"
                   value={pinInput}
                   onChange={(e) => setPinInput(e.target.value)}
-                  placeholder="Set 4-6 digit PIN"
+                  placeholder="Min 6 characters"
                   className="flex-1 px-3 py-2 border border-slate-200 rounded-xl text-xs font-mono focus:outline-none focus:border-indigo-500"
                 />
                 <button

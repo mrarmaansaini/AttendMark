@@ -200,9 +200,18 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isVerifiedWorkspaceEmailOwner(wsData) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == wsData.teacherEmail.lower();
+    }
+
     function canMutateStudentPassForWorkspace(data) {
       let wsAfter = getAfter(/databases/$(database)/documents/workspaces/$(data.workspaceCode)).data;
-      return !wsAfter.hasPin || ('pinAuthProof' in data && data.pinAuthProof == wsAfter.pinHash);
+      return !wsAfter.hasPin
+        || ('pinAuthProof' in data && data.pinAuthProof == wsAfter.pinHash)
+        || isVerifiedWorkspaceEmailOwner(wsAfter);
     }
 
     // ---------------- Collection Rules ----------------
@@ -222,7 +231,11 @@ service cloud.firestore {
         && incoming().emailHash == existing().emailHash
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (!existing().hasPin || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash))
+        && (
+          !existing().hasPin
+          || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash)
+          || isVerifiedWorkspaceEmailOwner(existing())
+        )
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'teacherEmail',
           'pinHash',
@@ -240,7 +253,8 @@ service cloud.firestore {
           'updatedAt'
         ]);
 
-      allow delete: if isValidWorkspaceId(workspaceId) && !existing().hasPin;
+      allow delete: if isValidWorkspaceId(workspaceId)
+        && (!existing().hasPin || isVerifiedWorkspaceEmailOwner(existing()));
     }
 
     match /teacherIndex/{emailHash} {
@@ -260,17 +274,41 @@ service cloud.firestore {
         && incoming().workspaceCode == existing().workspaceCode
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (!existing().hasPin || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash))
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'pinHash',
-          'pinAuthProof',
-          'hasPin',
-          'teacherName',
-          'schoolName',
-          'updatedAt'
-        ]);
+        && (
+          (
+            (!existing().hasPin || ('pinAuthProof' in incoming() && incoming().pinAuthProof == existing().pinHash))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pinHash',
+              'pinAuthProof',
+              'hasPin',
+              'teacherName',
+              'schoolName',
+              'updatedAt'
+            ])
+          )
+          ||
+          (
+            existsAfter(/databases/$(database)/documents/workspaces/$(existing().workspaceCode))
+            && isVerifiedWorkspaceEmailOwner(getAfter(/databases/$(database)/documents/workspaces/$(existing().workspaceCode)).data)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'pinHash',
+              'pinAuthProof',
+              'hasPin',
+              'teacherName',
+              'schoolName',
+              'updatedAt'
+            ])
+          )
+        );
 
-      allow delete: if isValidSha256(emailHash) && !existing().hasPin;
+      allow delete: if isValidSha256(emailHash)
+        && (
+          !existing().hasPin
+          || (
+            exists(/databases/$(database)/documents/workspaces/$(existing().workspaceCode))
+            && isVerifiedWorkspaceEmailOwner(get(/databases/$(database)/documents/workspaces/$(existing().workspaceCode)).data)
+          )
+        );
     }
 
     match /studentPasses/{uniqueCode} {

@@ -1,4 +1,11 @@
 import {
+  createUserWithEmailAndPassword,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signOut,
+  updatePassword
+} from 'firebase/auth';
+import {
   deleteDoc,
   doc,
   getDoc,
@@ -10,7 +17,7 @@ import {
   updateDoc,
   writeBatch
 } from 'firebase/firestore';
-import { firestore, handleFirestoreError, OperationType } from '../firebase';
+import { auth, firestore, handleFirestoreError, OperationType } from '../firebase';
 import {
   AttendMarkDb,
   StudentPassPayload,
@@ -262,6 +269,36 @@ export async function registerCloudWorkspace(db: AttendMarkDb): Promise<{
     throw new Error('A valid Teacher Email ID is required for cloud sync.');
   }
 
+  const rawPin = (db.profile.teacherPin || '').trim();
+  if (rawPin.length < 6) {
+    throw new Error('Please choose a Teacher Password / PIN of at least 6 characters.');
+  }
+
+  // Register teacher credentials in Firebase Auth so password reset emails work securely
+  try {
+    await createUserWithEmailAndPassword(auth, email, rawPin);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Email/Password Sign-In must be enabled in Firebase Console (Authentication -> Sign-in method -> Email/Password) before creating accounts with email reset support.'
+      );
+    }
+    if (code === 'auth/email-already-in-use') {
+      try {
+        await signInWithEmailAndPassword(auth, email, rawPin);
+      } catch {
+        throw new Error(
+          'An account with this Email ID already exists. Please Sign In or use Forgot Password.'
+        );
+      }
+    } else if (code === 'auth/weak-password') {
+      throw new Error('Password / PIN must be at least 6 characters.');
+    } else {
+      throw new Error(formatCloudErrorMessage(err));
+    }
+  }
+
   const emailHash = await hashTeacherEmail(email);
   const indexRef = doc(firestore, 'teacherIndex', emailHash);
   try {
@@ -372,9 +409,65 @@ export async function connectCloudWorkspace(params: {
     throw new Error('The Teacher Email ID does not match this Workspace Sync Code.');
   }
 
-  const candidatePinHash = await hashTeacherPin(cleanEmail, params.pin);
-  if (wsData.hasPin && candidatePinHash !== wsData.pinHash) {
-    throw new Error('Incorrect Teacher PIN. Please check your PIN and try again.');
+  const candidatePin = params.pin.trim();
+  const candidatePinHash = await hashTeacherPin(cleanEmail, candidatePin);
+
+  let firebaseAuthVerified = false;
+  let emailAuthEnabled = true;
+
+  if (candidatePin) {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, candidatePin);
+      firebaseAuthVerified = true;
+      if (wsData.pinHash !== candidatePinHash) {
+        await cred.user.getIdToken(true).catch(() => {});
+      }
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/operation-not-allowed') {
+        emailAuthEnabled = false;
+      } else if (code === 'auth/too-many-requests') {
+        throw new Error(
+          'Too many failed login attempts. Please wait a few minutes or use Forgot Password.'
+        );
+      } else if (code === 'auth/user-disabled') {
+        throw new Error('This teacher account has been disabled.');
+      } else if (code === 'auth/network-request-failed') {
+        throw new Error('Network error reaching Firebase Auth. Check your connection and try again.');
+      }
+    }
+  }
+
+  if (firebaseAuthVerified) {
+    // Sync Firestore pinHash if the teacher recently reset their password via email link
+    if (wsData.pinHash !== candidatePinHash) {
+      const wsRef = doc(firestore, 'workspaces', resolvedCode);
+      const idxRef = doc(firestore, 'teacherIndex', emailHash);
+      const idxSnap = await getDoc(idxRef).catch(() => null);
+      const batch = writeBatch(firestore);
+      batch.update(wsRef, {
+        pinHash: candidatePinHash,
+        pinAuthProof: candidatePinHash,
+        hasPin: candidatePinHash.length > 0,
+        updatedAt: serverTimestamp()
+      });
+      if (idxSnap && idxSnap.exists()) {
+        batch.update(idxRef, {
+          pinHash: candidatePinHash,
+          pinAuthProof: candidatePinHash,
+          hasPin: candidatePinHash.length > 0,
+          updatedAt: serverTimestamp()
+        });
+      }
+      await batch.commit().catch(() => {});
+    }
+  } else if (wsData.hasPin && candidatePinHash !== wsData.pinHash) {
+    throw new Error(
+      'Incorrect Teacher Email or Password / PIN. Please try again or request a reset link.'
+    );
+  } else if (emailAuthEnabled && candidatePin.length >= 6) {
+    // Transparently enroll legacy workspace owner into Firebase Auth on successful PIN match
+    await createUserWithEmailAndPassword(auth, cleanEmail, candidatePin).catch(() => {});
   }
 
   const remoteProfile = (wsData.profile || {}) as Partial<TeacherProfile>;
@@ -386,7 +479,7 @@ export async function connectCloudWorkspace(params: {
       schoolName: remoteProfile.schoolName || '',
       designation: remoteProfile.designation || '',
       preferredWhatsAppApp: remoteProfile.preferredWhatsAppApp || 'com.whatsapp',
-      teacherPin: params.pin.trim(),
+      teacherPin: candidatePin,
       workspaceCode: resolvedCode,
       lowAttendanceThreshold:
         typeof remoteProfile.lowAttendanceThreshold === 'number'
@@ -404,6 +497,54 @@ export async function connectCloudWorkspace(params: {
   }).db;
 
   return hydrated;
+}
+
+export async function sendTeacherPasswordResetLink(email: string): Promise<void> {
+  const cleanEmail = normalizeTeacherEmail(email);
+  if (!isValidTeacherEmail(cleanEmail)) {
+    throw new Error('Please enter a valid registered Teacher Email ID.');
+  }
+
+  // Verify Email/Password auth provider is enabled (does not create or mutate any user)
+  try {
+    await signInWithEmailAndPassword(auth, cleanEmail, '__provider_probe_check__');
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Email password reset is not enabled yet in Firebase Console. Enable Authentication -> Sign-in method -> Email/Password so Firebase can send secure reset links.'
+      );
+    }
+  }
+
+  try {
+    await sendPasswordResetEmail(auth, cleanEmail);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Email password reset is not enabled yet in Firebase Console. Enable Authentication -> Sign-in method -> Email/Password.'
+      );
+    }
+    if (code === 'auth/invalid-email') {
+      throw new Error('Please enter a valid registered Teacher Email ID.');
+    }
+    if (code === 'auth/too-many-requests') {
+      throw new Error('Too many reset requests. Please wait a few minutes before trying again.');
+    }
+    throw new Error(formatCloudErrorMessage(err));
+  }
+}
+
+export async function updateTeacherAuthPassword(newPassword: string): Promise<void> {
+  const user = auth.currentUser;
+  const clean = newPassword.trim();
+  if (!user || clean.length < 6) return;
+  await updatePassword(user, clean).catch(() => {});
+}
+
+export async function signOutFirebaseAuth(): Promise<void> {
+  await signOut(auth).catch(() => {});
 }
 
 export async function pushWorkspaceToCloud(
