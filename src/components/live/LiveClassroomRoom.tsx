@@ -1256,7 +1256,8 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             if (!whiteboardContainerRef.current) return;
             const nextW = Math.max(320, whiteboardContainerRef.current.clientWidth);
             const nextH = Math.max(280, whiteboardContainerRef.current.clientHeight);
-            stage.size({ width: nextW, height: nextH });
+            stage.width(nextW);
+            stage.height(nextH);
             layer.batchDraw();
           })
         : null;

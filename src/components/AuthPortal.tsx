@@ -577,38 +577,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     </div>
                   ) : (
                   <div className="space-y-3">
-                    {savedAccounts.length > 0 && (
-                      <div className="space-y-1.5">
-                        <p className="text-[11px] font-semibold text-slate-500">
-                          Cached on this device
-                        </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {savedAccounts.map((acc) => (
-                            <button
-                              key={acc.key}
-                              type="button"
-                              onClick={() => {
-                                setLoginEmail(acc.profile.email || acc.key);
-                                if (acc.profile.workspaceCode) {
-                                  setLoginWorkspaceCode(acc.profile.workspaceCode);
-                                }
-                                setTeacherError('');
-                              }}
-                              className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 text-left transition text-[11px]"
-                            >
-                              <span className="font-bold text-slate-800 block leading-tight">
-                                {acc.profile.fullName || 'Teacher'}
-                              </span>
-                              <span className="text-[10px] text-indigo-600 font-medium">
-                                {acc.profile.email}
-                                {acc.profile.workspaceCode ? ` · ${acc.profile.workspaceCode}` : ''}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
                     <form onSubmit={handleSignInSubmit} className="space-y-3">
                       <div>
                         <label className="block text-xs font-semibold text-slate-600 mb-1">

@@ -122,7 +122,7 @@ export function warmupPersonSegmenter(): Promise<ImageSegmenter | null> {
 
       const labels = seg.getLabels() || [];
       if (labels.length >= 2) {
-        const fgIdx = labels.findIndex((l) => l.toLowerCase() !== 'background');
+        const fgIdx = labels.findIndex((l: string) => l.toLowerCase() !== 'background');
         segmenterPersonIdx = fgIdx >= 0 ? fgIdx : 1;
         segmenterInvertMask = false;
       } else if (labels.length === 1 && labels[0]?.toLowerCase() === 'background') {
